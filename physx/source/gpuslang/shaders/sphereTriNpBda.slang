@@ -125,8 +125,8 @@
 // SAME order with the same types as `convexTrimeshNarrowphase` (:623-647): only
 // the typedef spellings (`SphereMeshPair` / `ConvexMeshPair`, both typedefs of
 // one struct at convexNpCommon.h:140-143) and one identifier differ.  So the blob
-// is the same 168 bytes and argument 18 is the same PINNED HOST pointer, and this
-// kernel's row points at `kCvxTriCore` with `kCvxTriCoreHostPtrMask`
+// is the same 168 bytes and argument 18 is the same already mapped pointer, and
+// this kernel's row points at `kCvxTriCore` with hostPtrMask 0
 // (PxgVulkanKernelAbi.cpp:1404-1405, :1432) like the other three sharers.
 //
 // P9.48d is why "close" is not good enough: `PxgCudaShim.cpp` requires an EXACT

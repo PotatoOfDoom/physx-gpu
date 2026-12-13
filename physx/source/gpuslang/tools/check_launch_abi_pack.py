@@ -1525,9 +1525,9 @@ SELFTEST_ROWS = [
      "static const uint8_t kPropagateStaticPGS[] = { 8, 8, 4, 4, 4, 1 };",
      [("STALE", "propagateStaticSolverBodyVelocities"),
       ("SIG-DIFF", "propagateStaticSolverBodyVelocities")]),
-    ("M9 hostPtrMask on a u32", "static const uint32_t kCvxTriCoreHostPtrMask = 1u << 18;",
-     "static const uint32_t kCvxTriCoreHostPtrMask = 1u << 15;",
-     [("MASK-BAD", "convexTrimeshNarrowphase")]),
+    ("M9 hostPtrMask on a u32", "static const uint32_t kSleepingHostPtrMask = 1u << 6;",
+     "static const uint32_t kSleepingHostPtrMask = 1u << 1;",
+     [("MASK-BAD", "cloth_sleeping"), ("MASK-BAD", "sb_sleeping")]),
     ("I3 a waived tail that OVERFLOWS the row", "static const uint8_t kPropagateStaticPGS[] = { 8, 8, 4, 4, 4 };",
      "static const uint8_t kPropagateStaticPGS[] = { 8, 8, 4, 4 };",
      [("TAIL-EXTRA", "propagateStaticSolverBodyVelocities")]),
@@ -1709,14 +1709,14 @@ def selftest(packs, sigs, abi_text):
             fails.append("SELFTEST BROKEN: the void**-follows-host scratch pack is not EQ to its row")
     # I4 has TWO halves and each must fire on its own: the row half in read_abi (bit <
     # argCount, row[i] == 8) and the host half in evaluate (8 bytes at every site).
-    old = "static const uint32_t kCvxTriCoreHostPtrMask = 1u << 18;"
+    old = "static const uint32_t kSleepingHostPtrMask = 1u << 6;"
     if abi_text.count(old) == 1:
-        rows, bad = read_abi(abi_text.replace(old, "static const uint32_t kCvxTriCoreHostPtrMask = 1u << 15;"))
-        if not any(c == "MASK-BAD" and k == "convexTrimeshNarrowphase" for (k, c, _m) in bad):
+        rows, bad = read_abi(abi_text.replace(old, "static const uint32_t kSleepingHostPtrMask = 1u << 1;"))
+        if not any(c == "MASK-BAD" and k == "cloth_sleeping" for (k, c, _m) in bad):
             fails.append("SELFTEST: read_abi must report MASK-BAD for a mask bit on a 4-byte row entry")
         got = set((c, k) for (c, k, _m) in evaluate(rows, [b for b in bad if b[1] != "MASK-BAD"],
                                                     packs, sigs)[0])
-        if ("MASK-BAD", "convexTrimeshNarrowphase") not in got:
+        if ("MASK-BAD", "cloth_sleeping") not in got:
             fails.append("SELFTEST: evaluate must report MASK-BAD for a mask bit on a 4-byte HOST argument")
     else:
         fails.append("SELFTEST BROKEN: I4 halves -- anchor not unique")

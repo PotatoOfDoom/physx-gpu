@@ -57,17 +57,18 @@ struct PxgKernelAbiRow
     //
     // WHY THIS EXISTS.  Under CUDA's unified addressing a `cuMemHostAlloc`
     // pointer is simultaneously a valid device pointer, so PhysX hands such
-    // pointers straight to kernels — `mMaxConvexMeshTempMemory`
-    // (PxgNarrowphaseCore.cpp:223) is one, written on the GPU with an atomicMax
-    // and read on the CPU with no copy at all (:1644).  This runtime backs pinned
+    // pointers straight to kernels — before 5.12 `mMaxConvexMeshTempMemory`
+    // was one, written on the GPU with an atomicMax and read on the CPU with no
+    // copy at all.  This runtime backs pinned
     // memory with a HOST-VISIBLE VULKAN BUFFER (PxgCudaShim::memHostAlloc), whose
     // CPU mapping and whose device address are unrelated numbers.  The blob
     // builder copies argument bytes verbatim, so without this mask the shader
     // would receive a CPU virtual address and dereference nonsense.
     //
     // Zero for every row that has no such argument.  The rows that set it are
-    // mapped (P9.97): the four convex/sphere trimesh and heightfield cores (bit 18,
-    // mMaxConvexMeshTempMemory) and the cloth / softbody sleeping pair (bit 6).
+    // mapped (P9.97): the cloth / softbody sleeping pair (bit 6).
+    // (The four convex/sphere trimesh and heightfield cores need no bit since 5.12: the
+    // engine maps mMaxConvexMeshTempMemoryMapped with getMappedDevicePtr before the launch.)
     // (5.6.1's dmaArticulationResidual, bit 1 -- a CUdeviceptr into pinned memory --
     // went with the kernel in 5.12.)  A set bit must name an argument that is 8 bytes in the
     // row AND at every launch site -- translateHostPtrs refuses every launch

@@ -1641,11 +1641,13 @@ static const uint8_t kPairMgmt[] = { 8, 1 };
 // range but ABOVE Vulkan's guaranteed 128, so it is portable only where the
 // device reports more; nothing in the runtime enforces the cap.
 //
-// ARGUMENT 18 IS A PINNED HOST POINTER.  `maxTempMemRequirement` is
-// cuMemHostAlloc'd (PxgNarrowphaseCore.cpp:223) and read by the CPU with no copy,
-// so the bridge must translate it to a buffer device address -- see the
-// hostPtrMask comment in PxgVulkanKernelAbi.h.  It is the first row in this table
-// to need that.
+// ARGUMENT 18 POINTS INTO PINNED HOST MEMORY, BUT hostPtrMask IS 0.
+// `maxTempMemRequirement` is cuMemHostAlloc'd and read by the CPU with no copy.
+// Since 5.12 the engine maps it itself with getMappedDevicePtr at all four launch
+// sites (PxgNarrowphaseCore.cpp), so it arrives as a device address.  Marking it
+// as well would translate it twice: a device address is in no pinned allocation,
+// so translateHostPtrs refuses every launch.  (On llvmpipe a pinned buffer's
+// device address equals its CPU address, which hides that.)
 static const uint8_t kCvxTriCore[] = { 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
                                        4, 8, 8, 8, 8, 4 };
 
@@ -1674,7 +1676,6 @@ static const uint8_t kCvxTriCorrelate[] = { 8, 8, 8, 8, 8, 8, 8, 4, 4, 8, 8 };
 //   -- the same shape as kFinishContacts, one 1-byte bool included.  160 bytes.
 static const uint8_t kCvxTriFinish[] = { 8, 8, 8, 8, 8, 8, 4, 8, 8, 8, 8, 1,
                                          8, 8, 8, 8, 8, 8, 4, 4, 4 };
-static const uint32_t kCvxTriCoreHostPtrMask = 1u << 18;
 
 // convexCorePlaneNphase_Kernel: numTests(4), 14 pointers, three PxU32 limits.
 static const uint8_t kCvxCorePlane[] = { 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
@@ -1691,28 +1692,28 @@ static const uint8_t kCvxCoreCloth[] = { 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 8, 80 };
 
 static const PxgKernelAbiRow kRows[] = {
     { "MemCopyBalanced", kMemCopyBalanced, uint32_t(sizeof(kMemCopyBalanced)) },
-    { "convexTrimeshNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)), kCvxTriCoreHostPtrMask },
+    { "convexTrimeshNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)) },
     // P9.51b: convexHeightfieldNarrowphase (convexHeightfield.cu:273-297) declares
     // the SAME 21 parameters in the same order with the same types as
     // convexTrimeshNarrowphase (convexMesh.cu:623-647), so the blob is byte-for-byte
-    // the same 168 bytes and argument 18 is the same pinned host pointer.  Sharing
+    // the same 168 bytes and argument 18 is the same already mapped pointer.  Sharing
     // the row is therefore the accurate description, not a shortcut -- and it means
     // a future edit to the trimesh signature cannot leave this one behind.
-    { "convexHeightfieldNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)), kCvxTriCoreHostPtrMask },
+    { "convexHeightfieldNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)) },
     // P9.52b-6: sphereHeightfieldNarrowphase (convexHeightfield.cu:791-818) declares
     // the SAME 21 parameters in the same order with the same types as the two rows
     // above, so the blob is byte-for-byte the same 168 bytes and argument 18 is the
-    // same pinned host pointer.  THREE kernels now share this row, which is the
+    // same already mapped pointer.  THREE kernels now share this row, which is the
     // accurate description rather than a shortcut: a future edit to any one of the
     // three signatures cannot leave the others behind.
-    { "sphereHeightfieldNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)), kCvxTriCoreHostPtrMask },
+    { "sphereHeightfieldNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)) },
     // P9.66b: the FOURTH sharer.  sphereTrimeshNarrowphase (convexMesh.cu:763-788)
     // declares the same 21 parameters in the same order with the same types as
     // convexTrimeshNarrowphase (:623-647); only the typedef spellings differ
     // (SphereMeshPair / ConvexMeshPair are two names for one struct,
-    // convexNpCommon.h:140-143).  Same 168-byte blob, same pinned host pointer at
-    // argument 18.
-    { "sphereTrimeshNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)), kCvxTriCoreHostPtrMask },
+    // convexNpCommon.h:140-143).  Same 168-byte blob, same already mapped pointer
+    // at argument 18.
+    { "sphereTrimeshNarrowphase", kCvxTriCore, uint32_t(sizeof(kCvxTriCore)) },
     // P9.67c: convexCorePlaneNphase_Kernel (convexCoreCollision.cu:449-468).
     // 18 arguments: numTests, 14 device pointers, three PxU32 byte limits = 136 B.
     // NOT the convex-plane row, which is 144 -- that kernel also takes

@@ -193,10 +193,10 @@ void convexTrimeshNarrowphase(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_Grou
         // cuMemHostAlloc'd word the CPU reads with no copy, where it drives the
         // collisionStackSize overflow warning.  P8.46a established two things this
         // depends on: that an atomic read-modify-write on such memory works at all
-        // here, and that the ABI must TRANSLATE the argument, since the runtime
-        // backs pinned memory with a host-visible buffer whose device address is
-        // its own number.  The kernel's ABI row carries the hostPtrMask bit for
-        // argument 19 for exactly that reason.
+        // here, and that the argument must be TRANSLATED, since the runtime backs
+        // pinned memory with a host-visible buffer whose device address is its own
+        // number.  Since 5.12 the engine does that (getMappedDevicePtr at the launch
+        // site), so the kernel's ABI row must NOT carry a hostPtrMask bit for it.
         const uint afterPairPadding = 3u * (CTC_MEM_PER_PAIR - 2u * 4u);
         const uint afterTriangleIndexPadding = gCt.nbContactManagers * 6u * 4u;
         const uint required = CTC_MEM_PER_PAIR * Ptr<uint>(gCt.midPhasePairsNeeded)[0]

@@ -112,8 +112,8 @@
 // SAME order with the same types as convexTrimeshNarrowphase (convexMesh.cu:623-647)
 // and convexHeightfieldNarrowphase (convexHeightfield.cu:273-297), so the push
 // constant blob is the same 168 bytes and argument 18 (`maxTempMemRequirement`) is
-// the same PINNED HOST pointer.  All three rows point at `kCvxTriCore` with
-// `kCvxTriCoreHostPtrMask`.  P9.48d is why that has to be exact rather than close:
+// the same already mapped pointer.  All three rows point at `kCvxTriCore` with
+// hostPtrMask 0.  P9.48d is why that has to be exact rather than close:
 // `PxgCudaShim.cpp` requires an EXACT blob match, and a kernel whose ABI row is
 // missing or wrong gets `pushConstantSizeFor() == 0` and every launch REFUSED IN
 // SILENCE, with fixtures, manifest test, suite and scenes all still green.

@@ -128,13 +128,13 @@
 // convexHeightfieldNarrowphase (:273-297) and convexTrimeshNarrowphase
 // (convexMesh.cu:623-647) declare the SAME 21 parameters in the SAME order with
 // the same types, so the push-constant blob is byte-identical and both rows in
-// `PxgVulkanKernelAbi.cpp` point at `kCvxTriCore` with `kCvxTriCoreHostPtrMask`.
+// `PxgVulkanKernelAbi.cpp` point at `kCvxTriCore`, both with hostPtrMask 0.
 // P9.48d is why that has to be exact rather than merely close: `PxgCudaShim.cpp`
 // requires an EXACT blob match, and a kernel whose ABI row is missing or wrong
 // gets `pushConstantSizeFor() == 0` and every launch REFUSED IN SILENCE.
 //
-// Argument 18 (`maxTempMemRequirement`) is PINNED HOST memory, which is why the
-// mask exists; see the trimesh core's header.
+// Argument 18 (`maxTempMemRequirement`) is PINNED HOST memory, which the engine
+// maps with getMappedDevicePtr before the launch; see the trimesh core.
 
 module convexHfCoreBda;
 
