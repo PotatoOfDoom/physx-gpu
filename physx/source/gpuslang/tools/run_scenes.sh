@@ -116,6 +116,8 @@ esac
 # 74 + 31 = 105 above; the full 5.12 run scores 99).  particleapply and
 # softbodydata stay, ported from the removed applyParticleBufferData / copy+applySoftBodyData
 # to the buffer flags / buffer writes + markDirty that 5.12 leaves.
+# The 5.13 migration added directapimove, directapiarti and cpuupdate, each with a PGS row:
+# 72 named scenes + 33 explicit rows = 105.
 # sdfquery (evaluatePointDistancesSDFBatch, PxDirectGPUAPI::evaluateSDFDistances) has
 # NO PGS row: it is a query between steps, and the solver never touches its output.
 SCENES="box stack plane sphere capsule capsulebox convex joint meshfloor spheremesh capsulemesh convexcoreplane convexcorebox convexcoremesh convexcoretrimesh convexcoretrough hffloor spherehf hfbigbox hfhugebox articulation
@@ -127,7 +129,8 @@ SCENES="box stack plane sphere capsule capsulebox convex joint meshfloor spherem
         sdfmesh forcethreshold aggregate directapiwrite extforce substepgravity slabgrid particleapply softbodydata
         directapimerge sdfquery softbodyhex particle2 articulationloop articulationstack
         clothonlink softbodyarticontact clothhangbox clothlinkattach clothtripin
-        softbodyrigidattach softbodyartiattach"
+        softbodyrigidattach softbodyartiattach
+        directapimove directapiarti cpuupdate"
 
 pass=0; fail=0; missing=0
 
@@ -262,6 +265,12 @@ run_one "softbodydata (PGS)" PXG_SCENE=softbodydata PXG_SOLVER=pgs
 # but lane D's observable -- the re-inserted body's velocity right after the reset step --
 # is the solver's, so it is scored under both, as directapi and directapiwrite are.
 run_one "directapimerge (PGS)" PXG_SCENE=directapimerge PXG_SOLVER=pgs
+# 5.13: state changed after the first step.  The uploads and merges are the same kernels
+# under both solvers, but every one-step observable (push-out, dv = F dt / m, fixed-base
+# stop) is the solver's, and the per-substep force remap (artiApplyTgsSubstepForces) is TGS only.
+run_one "directapimove (PGS)" PXG_SCENE=directapimove PXG_SOLVER=pgs
+run_one "directapiarti (PGS)" PXG_SCENE=directapiarti PXG_SOLVER=pgs
+run_one "cpuupdate (PGS)" PXG_SCENE=cpuupdate PXG_SOLVER=pgs
 # P9.95f: softbodyhex is the voxel (hex) softbody.  The named row above runs its default
 # `fork` arm (a duplicated voxel -> a 9th partition -> sb_gm_cp_solveTetrahedronsJacobi-
 # PartitionLaunch + applyDeformationDeltas, plus the GS hex branch).  `box` is the plain

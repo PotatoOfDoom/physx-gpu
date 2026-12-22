@@ -10,6 +10,9 @@ gpuslang harness on llvmpipe (Vulkan 1.4) in BOTH memory modes — default
 opt-in, so entries below that say "default mode" mean host-visible.
 
 Test count: **867/867** green in both modes (`ctest -N` in `build-gpuslang`).
+PhysX 5.13.0 (upstream b0d4d2a2): migrated from 5.12.0; 488-kernel registry (415 mapped, 402 with an ABI row),
+all checkers green.  Scenes: the 99 rows of the 5.12 sweep 99/99, plus six new rows (105 in the runner) run
+one by one in both memory modes.  Details in the 5.13 section below.  Before that:
 PhysX 5.12.0 (upstream b97365c6): engine migrated from 5.6.1; every device area ported (rigid solver/prep/
 integration/simcore, articulation, rigid + deformable narrowphase, particles, softbody, FEM cloth) against the
 5.12 CUDA, 487-kernel registry (414 mapped), all checkers green.  Scenes 99/99 after retiring the features 5.12
@@ -2780,6 +2783,56 @@ Modus und ein fortgesetztes Log lässt sich erneut fortsetzen (vorher begann der
 ctest 866/867 (+1 Skip, kein Validation-Layer) in beiden Modi, Szenen im neuen Standard 99/99. Weitere
 Performance-Schalter geprüft: alle Laufzeit-Defaults stehen schon auf schnell; offen ist nur optimiertes SPIR-V
 (`-O0`), das erst nach Umbau der Stamp-Reihenfolge (NoContraction/SZINP vor spirv-opt) sicher wäre.
+
+## Migration auf PhysX 5.13.0 — Engine-Import, Kernel-Deltas portiert
+
+**Import.** Upstream 5.13.0 (b0d4d2a2) per Drei-Wege-Merge über unseren 5.12-Stand (Basis f242ebf4). Vorher
+übernommen: PR #1 (Alex-G) — Bit 18 der `hostPtrMask` war in den vier Mesh-/Heightfield-Zeilen falsch, weil die
+Engine `mMaxConvexMeshTempMemoryMapped` seit 5.12 selbst mappt; auf echter Hardware wurde jeder dieser Launches
+verweigert (Device Lost, sobald eine Box ein Mesh berührt). llvmpipe zeigt das nicht (Device- = CPU-Adresse).
+
+**Device-Seite.** Registry 487 → 488 Kernel, 415 gemappt, 402 mit ABI-Zeile.
+- Broadphase: Work-Ids und Summen des inkrementellen SAP in 64 Bit (`PxgBroadPhaseDesc` 976 B, zweistufige
+  Präfixsumme pro Warp/Block). `cuOccupancyMaxActiveBlocksPerMultiprocessor` meldet NOT_SUPPORTED, die Engine
+  bleibt damit beim Standard-Grid.
+- Bounds/Transforms: `mergeTransformCacheAndBoundArrayChanges` (88 B) mit GPU-Pose für Starrkörper und Links,
+  `mergeChangedAABBMgrHandlesLaunch` (48 B) mit Filtergruppen-Prüfung, `PxgUpdateActorDataDesc` 64 B.
+- Artikulation: neu `markArticulationSlotsEmptyLaunch`; Upload nur bei gesetztem Dirty-Flag, die Direct-API
+  behält GPU-Geschwindigkeiten, Fixed Base nullt die Wurzelgeschwindigkeit, voller Dof-Nullfill;
+  `artiUpdateKinematic` läuft über die Slot-Zahl; Impulsmittelung endet am gemeinsamen Knoten; `cfmScale` bei
+  Link-Änderungen; Joint-Offset in voller Breite; Coriolis-Klemme über `dofIds`; Wurzel-deltaV für jede freie
+  Basis.
+- Convex↔Dreieck: Test des dritten Eckpunkts bei Kanten-Achsen, Mindestseparation im Polygon-Clip.
+
+**Host-Patch (neu).** `PxgCopyManager::dispatchCopy`: 5.13 legt pro Kinematik-Ziel einen Kopier-Deskriptor an;
+über 65535 hätte die Bridge das Grid abgelehnt und alle Ziele des Steps verloren. Grid gekappt, `memCopy.slang`
+läuft mit Group-Stride (der HLSL-Zwilling entfällt, `WorkgroupCount()` hat keine cs_6_0-Entsprechung).
+
+**Tests.** 867/867 in beiden Speichermodi (1 Skip, kein Validation-Layer). Fixtures mit Mutanten-Prüfung für
+jede Änderung; Vollständigkeits-, Bridge- und Host-Patch-Review ohne offene Portierungslücke.
+
+**Neue Szenen** (je TGS + PGS, `--strict`-fest): `directapimove` (Kinematik-Ziele, `setLocalPose`,
+`setGlobalPose` eines Static, GPU-Teleport eines ruhenden Kinematics, `copyContactData` samt Reset),
+`directapiarti` (Direct-API mit Artikulationen: Entfernen, Slot-Wiederverwendung, Link-/Fixed-Base-Änderung,
+`eUPDATE_KINEMATIC`), `cpuupdate` (Lock-Flags, Schwerkraft, Depenetration und Artikulations-Setter nach dem
+ersten Step). Negativkontrolle mit entferntem SPIR-V (memCopy, markArticulationSlotsEmptyBda, npArtiUpdateKin,
+updateArticulationsBda): jede Szene fällt an der erwarteten Stelle durch.
+`directapiwrite` zählt ungemappte Kernel jetzt nach dem Context-Release (vorher wirkungslos).
+
+**Szenen.** Voller Sweep device-local über die bisherigen 99 Zeilen: 99/99 + Refusal-Kontrolle. Die sechs neuen Zeilen
+einzeln (Sweep jetzt 105) und `directapiwrite` TGS/PGS: ok in beiden Speichermodi mit `PXG_REQUIRE_MAPPED=1`.
+
+**Offizieller Build.** noch nicht gelaufen.
+
+**Offen.**
+- Echte Hardware und Windows/MSVC unter 5.13 ungetestet.
+- Ohne End-to-End-Szene (nur Fixtures bzw. gelesen): Box gleitet über einen Mesh-/Heightfield-Rand,
+  `eSOLVE_ARTICULATION_CONTACT_LAST` mit freier Basis, ≥ 64 Links / ≥ 256 Dofs, Teleport eines reinen
+  Query-Shapes, `startEvent`-Reihenfolge, PBD-System entfernen und neu anlegen. `convexTrimeshCoreBda` und
+  `convexHfCoreBda` haben weiterhin keine eigene Fixture.
+- Mehr als 2^32 SAP-Vergleiche pro Achse sind nur bis zu den Histogrammen getestet, nicht im SAP-Kernel selbst.
+- `eventQuery` der Bridge meldet ein unfertiges Event als INVALID_VALUE statt NOT_READY; einziger Aufrufer ist
+  ein `PX_ASSERT` in `PxgCopyManager` (Debug-Build).
 
 ## Migration auf PhysX 5.12.0 — Engine-Import, alle Device-Bereiche portiert, Szenen 99/99
 

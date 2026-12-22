@@ -4545,7 +4545,7 @@
 },
 {
 "file": "pxgSlangPolyClip.slang",
-"code": "pcAddContacts(tI, b & 7u, v1 - s1 * axis, s1, maxSep, nbContacts);",
+"code": "pcAddContacts(tI, b & 7u, v1 - s1 * axis, s1, minSep, maxSep, nbContacts);",
 "kinds": [
 "F2-zero-minus"
 ],

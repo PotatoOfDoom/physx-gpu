@@ -1,6 +1,6 @@
 # PhysX GPU — Slang/Vulkan port (gpuslang)
 
-This directory contains the port of the PhysX 5.12.0 GPU pipeline from CUDA to
+This directory contains the port of the PhysX 5.13.0 GPU pipeline from CUDA to
 [Slang](https://shader-slang.org/). The kernels run on an explicit **Vulkan**
 compute backend, with a **Direct3D 12** backend alongside it, instead of the
 CUDA driver API. The unmodified engine host code (the `gpu*` modules:
@@ -64,9 +64,9 @@ gpuslang/
 
 ## Coverage
 
-The kernel registry (`PxgKernelNames.h`) has **487** kernels.
-`include/PxgSlangKernelManifest.h` maps **414** of them to an entry point in 170
-SPIR-V modules. Of those, **401** have a launch-ABI row in
+The kernel registry (`PxgKernelNames.h`) has **488** kernels.
+`include/PxgSlangKernelManifest.h` maps **415** of them to an entry point in 171
+SPIR-V modules. Of those, **402** have a launch-ABI row in
 `bridge/PxgVulkanKernelAbi.cpp`, which makes them launchable by the engine
 (`tools/check_launch_abi.py`). Everything that is not both mapped and wired is
 unreachable in this build. `tools/check_unmapped_reachability.py` and the
@@ -76,8 +76,8 @@ ratchet files classify these kernels:
 |---|---|---|
 | 13 | mapped, no ABI row (`KNOWN_UNWIRED`) | Owned only by objects the PhysicsGpu factory (`physxgpu/src/PxgPhysXGpu.cpp`) constructs. That factory is not compiled here, and `PxGpuCreatePhysicsGpu()` returns NULL. These are the generic scan/radix utilities (incl. `reorderKernel`, which has no caller even upstream), `interleaveBuffers`, and the five skinning kernels. |
 | 58 | unmapped, STANDALONE | App-facing features behind the same factory: isosurface extraction, SDF builder, sparse-grid provider, anisotropy, smoothed positions. |
-| 11 | unmapped, ORPHAN | Nothing launches them, even upstream. |
-| 4 | unmapped, ENGINE-named but dead (`tools/engine_reachable_unmapped.txt`) | `trimeshHeightfieldNarrowphase` sits in a dispatch bucket that no classifier produces. `sb_plasticDeformLaunch`/`sb_plasticDeformLaunch2` have a single caller, and it is commented out upstream. `copyUserData` belongs to an owner class that is never constructed. |
+| 12 | unmapped, ORPHAN | Nothing launches them, even upstream. |
+| 3 | unmapped, ENGINE-named but dead (`tools/engine_reachable_unmapped.txt`) | `trimeshHeightfieldNarrowphase` sits in a dispatch bucket that no classifier produces. `sb_plasticDeformLaunch`/`sb_plasticDeformLaunch2` have a single caller, and it is commented out upstream. |
 
 Both lists are ratchets: a new unwired or reachable-unmapped kernel fails the
 build, and so does a stale entry. The articulation branch of
@@ -290,15 +290,15 @@ accumulation.
   largest push block is 192 B (some drivers allow only 128). Its largest
   groupshared footprint is 31744 B (the Vulkan minimum is 16384).
 
-### The test suite (`ctest`): 892 tests
+### The test suite (`ctest`): 867 tests
 
 | Group | Count | What it is |
 |---|---|---|
-| `gpuslang.<suite>` | 512 | GPU fixture suites in `gpuslang-tests`, each with many cases: Phase-1 cores; engine-ABI kernel fixtures for broadphase, narrowphase (convex/mesh/heightfield/SDF/tri-tri), solver PGS/TGS, articulations, softbody, FEM cloth and particles (PBD, diffuse); the runtime and shim (`p0`–`p6`, `p3CudaContext`, `p4Loader`, `pipelineRefusal`, …) |
-| `gpuslang.hlsl.<entry>` | 356 | D3D12 path: `slangc -target hlsl -profile cs_6_0` cross-compile of each listed entry (HLSL only, no DXIL, no execution) |
+| `gpuslang.<suite>` | 501 | GPU fixture suites in `gpuslang-tests`, each with many cases: Phase-1 cores; engine-ABI kernel fixtures for broadphase, narrowphase (convex/mesh/heightfield/SDF/tri-tri), solver PGS/TGS, articulations, softbody, FEM cloth and particles (PBD, diffuse); the runtime and shim (`p0`–`p6`, `p3CudaContext`, `p4Loader`, `pipelineRefusal`, …) |
+| `gpuslang.hlsl.<entry>` | 342 | D3D12 path: `slangc -target hlsl -profile cs_6_0` cross-compile of each listed entry (HLSL only, no DXIL, no execution) |
 | tool tests | 24 | the 20 checkers, `sweepTimeoutPolicy`, `sweepRunners`, `vvlTriage`, and `validationSubset` (skipped, exit 77, when no validation layer is found) |
 
-### The scene harness (`gpu-sdk-step`, `tools/run_scenes.sh`): 85 rows
+### The scene harness (`gpu-sdk-step`, `tools/run_scenes.sh`): 105 rows
 
 `gpu-sdk-step` builds a real `PxScene` from the CPU SDK with
 `eENABLE_GPU_DYNAMICS` and the GPU broadphase. The engine's GPU module pointer
@@ -310,7 +310,7 @@ analytic or the CPU solver.
 
 - Scenes are selected with `PXG_SCENE=<name>` and stepped with `PXG_GPU_STEP=1`.
   The solver is TGS by default and PGS with `PXG_SOLVER=pgs`.
-- `tools/run_scenes.sh` scores **85 rows**: 64 named scenes plus 21 explicit
+- `tools/run_scenes.sh` scores **105 rows**: 72 named scenes plus 33 explicit
   variants. The variants are:
   - the settling bag;
   - softbody on mesh / convex-core / heightfield / SDF-mesh floors;
@@ -336,7 +336,7 @@ A full run takes over an hour on llvmpipe.
 Requirements:
 
 - C++17 compiler and CMake ≥ 3.16 (≥ 3.21 for the SDK build through
-  `generate_projects`, as PhysX 5.12 requires);
+  `generate_projects`, as PhysX 5.13 requires);
 - Vulkan SDK headers and loader;
 - a Vulkan ≥ 1.2 ICD (Mesa llvmpipe is what everything has been run on). The
   engine path needs `bufferDeviceAddress` and `shaderInt64`, and SDF textures
@@ -357,7 +357,7 @@ cmake -S physx/source/gpuslang/sdktest -B build-sdk -DCMAKE_BUILD_TYPE=Release
 cmake --build build-sdk -j --target gpu-sdk-step
 cd build-sdk
 PXG_SHADER_DIR=../build-gpuslang/shaders PXG_SCENE=box PXG_GPU_STEP=1 ./gpu-sdk-step
-sh ../physx/source/gpuslang/tools/run_scenes.sh              # all 85 rows + refusal control (device-local)
+sh ../physx/source/gpuslang/tools/run_scenes.sh              # all 105 rows + refusal control (device-local)
 PXG_DEVICE_V2=0 sh ../physx/source/gpuslang/tools/run_scenes.sh   # the same in host-visible mode
 cd ..
 

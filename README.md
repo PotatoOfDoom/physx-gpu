@@ -4,7 +4,7 @@ This repository is a port of all PhysX GPU kernels to Slang for usage in Vulkan 
 
 Overview:
 
-- `physx/` — the imported PhysX 5.12 open-source release (BSD-3-Clause),
+- `physx/` — the imported PhysX 5.13 open-source release (BSD-3-Clause),
   unmodified baseline including the original CUDA sources.
   See [UPSTREAM_README.md](UPSTREAM_README.md) and [LICENSE.md](LICENSE.md).
 - `physx/source/gpuslang/` — the migration: Slang kernels, the

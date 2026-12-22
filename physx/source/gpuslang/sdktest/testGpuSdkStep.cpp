@@ -1760,10 +1760,10 @@ DirectApiWriteScene buildDirectApiWriteScene(PxPhysics* physics, PxScene* scene,
 //               slab G2 is added under it: an isNew record (from == to), copied from
 //               the CPU arrays.  Two far decoy slabs are added in the same window.
 //   S  (x=-10)  A falls from y=2 onto G1, which exists from step 0.  In the same
-//               window resetFiltering(G1) re-inserts G1 under a NEW element id: a
-//               device-to-device record (ScShapeSimBase.cpp:106-157).
+//               window resetFiltering(G1) re-inserts G1 under a NEW element id: an
+//               eCOPY_FROM_CPU record, because G1 is static (PxgBoundsArray::updateBounds).
 //   D  (x=+10)  C falls from y=3 onto G3 and rests.  After step 60 resetFiltering(C)
-//               re-inserts C: a device-to-device record for a DYNAMIC body, whose
+//               re-inserts C: an eCOMPUTE_FROM_GPU_POSE record for a DYNAMIC body, whose
 //               device slot (the GPU pose) and CPU slot (the stale spawn pose, y=3:
 //               host writeback is off) differ.  resetFiltering on a dynamic always
 //               calls wakeUpInternal() too (NpScene.cpp:2597-2599).
@@ -1849,6 +1849,82 @@ DirectApiMergeScene buildDirectApiMergeScene(PxPhysics* physics, PxScene* scene,
     s.C = body(10.0f, 3.0f);
     s.B = body(-30.0f, 5.0f);
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// PXG_SCENE=directapimove / directapiarti / cpuupdate: the 5.13 "state changed after the
+// first step" paths.  See the scene blocks in main() for the lanes and the numbers.
+// ---------------------------------------------------------------------------
+
+// makeMergeSlab's box (half (2, 0.5, 2)) as a KINEMATIC body, centred at p.  Not added.
+PxRigidDynamic* makeKinematicSlab(PxPhysics* physics, PxMaterial* material, const PxVec3& p)
+{
+    PxRigidDynamic* k = physics->createRigidDynamic(PxTransform(p));
+    PxShape* shape = physics->createShape(PxBoxGeometry(2.0f, 0.5f, 2.0f), *material, true);
+    k->attachShape(*shape);
+    shape->release();
+    k->setMass(1000.0f);
+    k->setMassSpaceInertiaTensor(boxInertia(PxVec3(2.0f, 0.5f, 2.0f), 1000.0f));
+    k->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+    return k;
+}
+
+// A box articulation link with ONE exclusive shape (setLocalPose needs it writable), no damping.
+PxArticulationLink* addMoveLink(PxPhysics* physics, PxMaterial* material, PxArticulationReducedCoordinate* arti,
+                                PxArticulationLink* parent, const PxVec3& p, const PxVec3& half, float mass,
+                                bool gravity)
+{
+    PxArticulationLink* l = arti->createLink(parent, PxTransform(p));
+    PxShape* s = physics->createShape(PxBoxGeometry(half), *material, true);
+    l->attachShape(*s);
+    s->release();
+    l->setMass(mass);
+    l->setMassSpaceInertiaTensor(boxInertia(half, mass));
+    l->setLinearDamping(0.0f);
+    l->setAngularDamping(0.0f);
+    l->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, !gravity);
+    return l;
+}
+
+// `articulation`'s hinge (base half 0.2, rod half (0.5, 0.1, 0.1) on its +x face, one revolute
+// dof about z), fixed base at p, gravity OFF so that it holds any joint position.
+PxArticulationReducedCoordinate* makeHingeArti(PxPhysics* physics, PxMaterial* material, const PxVec3& p)
+{
+    PxArticulationReducedCoordinate* a = physics->createArticulationReducedCoordinate();
+    a->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
+    a->setSleepThreshold(0.0f);
+    PxArticulationLink* base = addMoveLink(physics, material, a, NULL, p, PxVec3(0.2f), 10.0f, false);
+    PxArticulationLink* rod = addMoveLink(physics, material, a, base, p + PxVec3(0.7f, 0.0f, 0.0f),
+                                          PxVec3(0.5f, 0.1f, 0.1f), 10.0f, false);
+    PxArticulationJointReducedCoordinate* j = rod->getInboundJoint();
+    j->setJointType(PxArticulationJointType::eREVOLUTE);
+    j->setParentPose(PxTransform(PxVec3(0.2f, 0.0f, 0.0f)));
+    j->setChildPose(PxTransform(PxVec3(-0.5f, 0.0f, 0.0f)));
+    j->setMotion(PxArticulationAxis::eSWING2, PxArticulationMotion::eFREE);
+    return a;
+}
+
+// A FLOATING pair: two 10 kg boxes (half 0.25), the second welded (eFIX) 1 m along +x.  A force
+// along x on the root passes through the common centre of mass: dv = F dt / (m0 + m1), no spin.
+PxArticulationReducedCoordinate* makeFloatingPair(PxPhysics* physics, PxMaterial* material, const PxVec3& p)
+{
+    PxArticulationReducedCoordinate* a = physics->createArticulationReducedCoordinate();
+    a->setSleepThreshold(0.0f);
+    PxArticulationLink* root = addMoveLink(physics, material, a, NULL, p, PxVec3(0.25f), 10.0f, false);
+    PxArticulationLink* tip = addMoveLink(physics, material, a, root, p + PxVec3(1.0f, 0.0f, 0.0f),
+                                          PxVec3(0.25f), 10.0f, false);
+    PxArticulationJointReducedCoordinate* j = tip->getInboundJoint();
+    j->setJointType(PxArticulationJointType::eFIX);
+    j->setParentPose(PxTransform(PxVec3(1.0f, 0.0f, 0.0f)));
+    j->setChildPose(PxTransform(PxIdentity));
+    return a;
+}
+
+PxArticulationLink* artiLink(PxArticulationReducedCoordinate* a, PxU32 i)
+{
+    PxArticulationLink* l = NULL;
+    a->getLinks(&l, 1, i);
+    return l;
 }
 
 // PXG_SCENE=sdfquery (P9.95): evaluatePointDistancesSDFBatch, the kernel behind
@@ -8707,6 +8783,19 @@ int main()
             sceneDesc.flags |= PxSceneFlag::eENABLE_DIRECT_GPU_API;
             std::printf("  [ P9.95 ] eENABLE_DIRECT_GPU_API raised (directapimerge)\n");
         }
+        // 5.13 -- PXG_SCENE=directapimove / directapiarti: direct-GPU-API scenes, no control arm.
+        if (sn && (!std::strcmp(sn, "directapimove") || !std::strcmp(sn, "directapiarti")))
+        {
+            if (cpuControl)
+            {
+                std::printf("[ FAIL ] gpu-sdk-step: PXG_SCENE=%s requires the GPU pipeline; "
+                            "PXG_CPU_CONTROL=1 is incompatible with eENABLE_DIRECT_GPU_API\n", sn);
+                physics->release(); cudaCtx->release(); foundation->release();
+                return 1;
+            }
+            sceneDesc.flags |= PxSceneFlag::eENABLE_DIRECT_GPU_API;
+            std::printf("  [ 5.13 ] eENABLE_DIRECT_GPU_API raised (%s)\n", sn);
+        }
         // P9.95 -- PXG_SCENE=sdfquery: PxDirectGPUAPI::evaluateSDFDistances is refused
         // unless the direct-GPU API is initialized (NpDirectGPUAPI.cpp:156), which needs
         // this flag at createScene and one completed step.
@@ -13882,6 +13971,480 @@ int main()
         return 2;
     }
 
+    // PXG_SCENE=directapimove (5.13): shapes and bodies MOVED through the CPU API or by a GPU
+    // teleport while the direct-GPU API is on.  Every slab top ends at y = 0 unless said otherwise.
+    //   K (x=0)    kinematic slab, setKinematicTarget 1/60 m per step for 60 steps, a box on top.
+    //   S (x=-10)  static slab, setGlobalPose from z=30 to under a falling box.
+    //   L (x=10)   hovering box, setLocalPose drops its shape 0.1 into a slab: pushed out NEXT step.
+    //   H (x=20)   kinematic slab, idle (deactivated), teleported under a falling box by
+    //              setRigidDynamicData(eGLOBAL_POSE).
+    //   then copyContactData: exactly the pairs K, S, H; all boxes removed: count reset to 0, in a
+    //   step without any solver work in which K's target must still arrive.
+    if (!std::strcmp(sceneName, "directapimove"))
+    {
+        auto body = [&](float x, float y) {
+            PxRigidDynamic* b = addDynamic(physics, scene, material, PxBoxGeometry(0.5f, 0.5f, 0.5f),
+                                           boxInertia(PxVec3(0.5f), 1000.0f), y, x);
+            b->setSleepThreshold(0.0f);
+            return b;
+        };
+        PxRigidDynamic* K = makeKinematicSlab(physics, material, PxVec3(0.0f, -0.5f, 0.0f));
+        scene->addActor(*K);
+        PxRigidStatic* S = makeMergeSlab(physics, material, -10.0f);
+        S->setGlobalPose(PxTransform(PxVec3(-10.0f, -0.5f, 30.0f)));
+        scene->addActor(*S);
+        PxRigidStatic* slabL = makeMergeSlab(physics, material, 10.0f);
+        scene->addActor(*slabL);
+        PxRigidDynamic* H = makeKinematicSlab(physics, material, PxVec3(20.0f, -0.5f, 30.0f));
+        scene->addActor(*H);
+        PxRigidDynamic* bK = body(0.0f, 0.5f);
+        PxRigidDynamic* bS = body(-10.0f, 2.0f);
+        PxRigidDynamic* bH = body(20.0f, 3.0f);
+        PxRigidDynamic* bL = physics->createRigidDynamic(PxTransform(PxVec3(10.0f, 1.0f, 0.0f)));
+        PxShape* shL = physics->createShape(PxBoxGeometry(0.5f, 0.5f, 0.5f), *material, true);
+        bL->attachShape(*shL);
+        shL->release();   // bL keeps it: shL stays valid while attached
+        bL->setMass(1000.0f);
+        bL->setMassSpaceInertiaTensor(boxInertia(PxVec3(0.5f), 1000.0f));
+        bL->setSleepThreshold(0.0f);
+        bL->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
+        scene->addActor(*bL);
+        std::printf("  [  OK  ] scene 'directapimove' built: kinematic target (K), static setGlobalPose (S), "
+                    "setLocalPose (L), teleported idle kinematic (H)\n");
+        if (!std::getenv("PXG_GPU_STEP"))
+        {
+            std::printf("[  OK  ] gpu-sdk-step: directapimove pipeline CONSTRUCTED (set PXG_GPU_STEP=1 to step it)\n");
+            scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+            return 0;
+        }
+        const float dt = 1.0f / 60.0f;
+        PxCudaContext* ctx = cudaCtx->getCudaContext();
+        PxDirectGPUAPI& api = scene->getDirectGPUAPI();
+        static const float POISON = -999.0f;
+        const PxU32 MAX_PAIRS = 8;
+        CUdeviceptr devIdx = 0, devData = 0, devPairs = 0, devCount = 0;
+        if (ctx->memAlloc(&devIdx, sizeof(PxU32)) != 0 || !devIdx ||
+            ctx->memAlloc(&devData, 8 * sizeof(float)) != 0 || !devData ||
+            ctx->memAlloc(&devPairs, MAX_PAIRS * sizeof(PxGpuContactPair)) != 0 || !devPairs ||
+            ctx->memAlloc(&devCount, sizeof(PxU32)) != 0 || !devCount)
+        {
+            std::printf("[ FAIL ] gpu-sdk-step: directapimove memAlloc failed\n");
+            scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+            return 1;
+        }
+        int failures = 0;
+        auto near = [&](const char* what, float got, float want, float tol) {
+            if (!(std::fabs(got - want) <= tol))
+            { std::printf("FAIL: %s = %.6f, expected %.6f +- %g\n", what, got, want, tol); ++failures; }
+        };
+        auto step = [&]() { scene->simulate(dt); scene->fetchResults(true); };
+        using RT = PxRigidDynamicGPUAPIReadType;
+        // Element `e` of one body's pose (q.xyzw, p.xyz: y is 5) or velocity (y is 1).
+        auto rd = [&](PxRigidDynamic* b, RT::Enum type, int e) -> float {
+            float h[8];
+            for (float& f : h) f = POISON;
+            ctx->memcpyHtoD(devData, h, sizeof(h));
+            const PxU32 gi = b->getGPUIndex();
+            ctx->memcpyHtoD(devIdx, &gi, sizeof(PxU32));
+            if (!api.getRigidDynamicData(reinterpret_cast<void*>(devData),
+                                         reinterpret_cast<const PxRigidDynamicGPUIndex*>(devIdx), type, 1))
+            { std::printf("FAIL: getRigidDynamicData returned false\n"); ++failures; }
+            ctx->memcpyDtoH(h, devData, sizeof(h));
+            return h[e];
+        };
+        auto contacts = [&](std::vector<PxGpuContactPair>& pairs) -> PxU32 {
+            PxU32 count = 777;   // poison: a skipped reset leaves it
+            ctx->memcpyHtoD(devCount, &count, sizeof(PxU32));
+            if (!api.copyContactData(reinterpret_cast<void*>(devPairs), reinterpret_cast<PxU32*>(devCount), MAX_PAIRS))
+            { std::printf("FAIL: copyContactData returned false\n"); ++failures; }
+            ctx->memcpyDtoH(&count, devCount, sizeof(PxU32));
+            pairs.resize(MAX_PAIRS);
+            ctx->memcpyDtoH(pairs.data(), devPairs, MAX_PAIRS * sizeof(PxGpuContactPair));
+            return count;
+        };
+
+        // Two steps: the first initializes the API, the second runs with change tracking on.
+        step(); step();
+        S->setGlobalPose(PxTransform(PxVec3(-10.0f, -0.5f, 0.0f)));
+        near("L.y before setLocalPose", rd(bL, RT::eGLOBAL_POSE, 5), 1.0f, 1e-6f);
+        shL->setLocalPose(PxTransform(PxVec3(0.0f, -0.6f, 0.0f)));
+
+        // 60 steps of kinematic motion.  Every step's GPU pose must BE that step's target.
+        float worstK = 0.0f;
+        for (int i = 1; i <= 60; ++i)
+        {
+            const float yT = -0.5f + float(i) / 60.0f;
+            K->setKinematicTarget(PxTransform(PxVec3(0.0f, yT, 0.0f)));
+            if (i == 20)
+            {
+                const float pose[7] = { 0.0f, 0.0f, 0.0f, 1.0f, 20.0f, -0.5f, 0.0f };
+                ctx->memcpyHtoD(devData, pose, sizeof(pose));
+                const PxU32 gi = H->getGPUIndex();
+                ctx->memcpyHtoD(devIdx, &gi, sizeof(PxU32));
+                if (!api.setRigidDynamicData(reinterpret_cast<const void*>(devData),
+                                             reinterpret_cast<const PxRigidDynamicGPUIndex*>(devIdx),
+                                             PxRigidDynamicGPUAPIWriteType::eGLOBAL_POSE, 1))
+                { std::printf("FAIL: setRigidDynamicData(H) returned false\n"); ++failures; }
+            }
+            step();
+            worstK = PxMax(worstK, std::fabs(rd(K, RT::eGLOBAL_POSE, 5) - yT));
+            if (i == 1)
+            {
+                const float yL = rd(bL, RT::eGLOBAL_POSE, 5);
+                std::printf("  L.y one step after setLocalPose = %.6f (1.000000: the merge did not run)\n", yL);
+                if (!(yL > 1.001f && yL < 1.2f))
+                { std::printf("FAIL: L was not pushed out in the step after setLocalPose\n"); ++failures; }
+                scene->removeActor(*bL);       // a later touching pair would blur the pair count
+                scene->removeActor(*slabL);
+            }
+        }
+        near("K: worst |GPU pose - target| over 60 steps", worstK, 0.0f, 1e-5f);
+        for (int i = 0; i < 90; ++i) step();
+        const float yK = rd(bK, RT::eGLOBAL_POSE, 5), yS = rd(bS, RT::eGLOBAL_POSE, 5), yH = rd(bH, RT::eGLOBAL_POSE, 5);
+        std::printf("  final: K box %.4f (1.5)  S box %.4f (0.5)  H box %.4f (0.5)\n", yK, yS, yH);
+        near("box on K (rode the kinematic 1 m up)", yK, 1.5f, 0.02f);
+        near("box on S (static slab moved by setGlobalPose)", yS, 0.5f, 0.02f);
+        near("box on H (idle kinematic teleported on the GPU)", yH, 0.5f, 0.02f);
+
+        std::vector<PxGpuContactPair> pairs;
+        const PxU32 n = contacts(pairs);
+        std::printf("  copyContactData: %u pair(s)\n", n);
+        if (n != 3) { std::printf("FAIL: copyContactData reports %u pairs, expected 3\n", n); ++failures; }
+        const std::pair<PxActor*, PxActor*> want[3] = { { K, bK }, { S, bS }, { H, bH } };
+        for (const auto& w : want)
+        {
+            int hits = 0;
+            for (PxU32 i = 0; i < PxMin(n, MAX_PAIRS); ++i)
+            {
+                const PxGpuContactPair& p = pairs[i];
+                if ((p.actor0 == w.first && p.actor1 == w.second) || (p.actor0 == w.second && p.actor1 == w.first))
+                {
+                    ++hits;
+                    if (p.nbPatches != 1 || p.nbContacts != 4)
+                    { std::printf("FAIL: a box/slab pair has %u patch(es), %u contact(s), expected 1 and 4\n",
+                                  unsigned(p.nbPatches), unsigned(p.nbContacts)); ++failures; }
+                }
+            }
+            if (hits != 1) { std::printf("FAIL: a slab/box actor pair is reported %d times\n", hits); ++failures; }
+        }
+
+        // No dynamic body left: no pair reaches contact generation and the solver is skipped.  The
+        // count must be reset, and K's target (one 1 m jump) must be applied without the solver.
+        scene->removeActor(*bK); scene->removeActor(*bS); scene->removeActor(*bH);
+        K->setKinematicTarget(PxTransform(PxVec3(0.0f, 1.5f, 0.0f)));
+        step();
+        const PxU32 n0 = contacts(pairs);
+        if (n0 != 0) { std::printf("FAIL: copyContactData left %u in the count, expected 0\n", n0); ++failures; }
+        near("K after a step without solver work", rd(K, RT::eGLOBAL_POSE, 5), 1.5f, 1e-5f);
+        // A box put on K's NEW top: K's shape was not updated by that step, so the next step's merge
+        // has to recompute it from the GPU pose.  Stale shape: one step of free fall.
+        PxRigidDynamic* bN = body(0.0f, 2.5f);
+        step();
+        near("v_y of a box set on K right after the jump (-0.1635 = K's shape is stale)",
+             rd(bN, RT::eLINEAR_VELOCITY, 1), 0.0f, 0.03f);
+
+        ctx->memFree(devIdx); ctx->memFree(devData); ctx->memFree(devPairs); ctx->memFree(devCount);
+        scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+        failures += unmappedPenalty();
+        if (failures == 0)
+        {
+            std::printf("[  OK  ] gpu-sdk-step: directapimove: kinematic targets, static and shape-local moves and a "
+                        "teleported idle kinematic all reach collision detection, contact counts reset\n");
+            return 0;
+        }
+        std::printf("[ FAIL ] gpu-sdk-step: scene 'directapimove': %d check(s) failed\n", failures);
+        return 2;
+    }
+
+    // PXG_SCENE=directapiarti (5.13): articulations under the direct-GPU API, across a removal.
+    // Slots (getGPUIndex): A 0, F 1, C 2.  A and C are fixed-base hinges, F a floating pair.
+    if (!std::strcmp(sceneName, "directapiarti"))
+    {
+        PxArticulationReducedCoordinate* A = makeHingeArti(physics, material, PxVec3(-10.0f, 3.0f, 0.0f));
+        PxArticulationReducedCoordinate* F = makeFloatingPair(physics, material, PxVec3(20.0f, 5.0f, 0.0f));
+        PxArticulationReducedCoordinate* C = makeHingeArti(physics, material, PxVec3(10.0f, 3.0f, 0.0f));
+        scene->addArticulation(*A); scene->addArticulation(*F); scene->addArticulation(*C);
+        scene->addActor(*makeMergeSlab(physics, material, -20.0f));
+        // A rigid body that is always active (see buildArticulationScene on articulation-only islands).
+        scene->addActor(*makeMergeSlab(physics, material, -30.0f));
+        PxRigidDynamic* companion = addDynamic(physics, scene, material, PxBoxGeometry(0.5f, 0.5f, 0.5f),
+                                               boxInertia(PxVec3(0.5f), 1000.0f), 0.5f, -30.0f);
+        companion->setSleepThreshold(0.0f);
+        std::printf("  [  OK  ] scene 'directapiarti' built: hinges A (slot %u), C (slot %u), floating pair F (slot %u)\n",
+                    A->getGPUIndex(), C->getGPUIndex(), F->getGPUIndex());
+        if (!std::getenv("PXG_GPU_STEP"))
+        {
+            std::printf("[  OK  ] gpu-sdk-step: directapiarti pipeline CONSTRUCTED (set PXG_GPU_STEP=1 to step it)\n");
+            scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+            return 0;
+        }
+        const float dt = 1.0f / 60.0f;
+        PxCudaContext* ctx = cudaCtx->getCudaContext();
+        PxDirectGPUAPI& api = scene->getDirectGPUAPI();
+        static const float POISON = -999.0f;
+        const size_t MAX_FLOATS = 16;   // 2 links x PxTransform, plus a guard
+        CUdeviceptr devIdx = 0, devData = 0;
+        if (ctx->memAlloc(&devIdx, sizeof(PxU32)) != 0 || !devIdx ||
+            ctx->memAlloc(&devData, MAX_FLOATS * sizeof(float)) != 0 || !devData)
+        {
+            std::printf("[ FAIL ] gpu-sdk-step: directapiarti memAlloc failed\n");
+            scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+            return 1;
+        }
+        int failures = 0;
+        auto near = [&](const char* what, float got, float want, float tol) {
+            if (!(std::fabs(got - want) <= tol))
+            { std::printf("FAIL: %s = %.6f, expected %.6f +- %g\n", what, got, want, tol); ++failures; }
+        };
+        auto step = [&]() { scene->simulate(dt); scene->fetchResults(true); };
+        using RT = PxArticulationGPUAPIReadType;
+        using WT = PxArticulationGPUAPIWriteType;
+        auto rd = [&](PxArticulationReducedCoordinate* a, RT::Enum type) -> std::vector<float> {
+            std::vector<float> h(MAX_FLOATS, POISON);
+            ctx->memcpyHtoD(devData, h.data(), MAX_FLOATS * sizeof(float));
+            const PxU32 gi = a->getGPUIndex();
+            ctx->memcpyHtoD(devIdx, &gi, sizeof(PxU32));
+            if (!api.getArticulationData(reinterpret_cast<void*>(devData),
+                                         reinterpret_cast<const PxArticulationGPUIndex*>(devIdx), type, 1))
+            { std::printf("FAIL: getArticulationData returned false\n"); ++failures; }
+            ctx->memcpyDtoH(h.data(), devData, MAX_FLOATS * sizeof(float));
+            return h;
+        };
+        auto wr = [&](PxArticulationReducedCoordinate* a, WT::Enum type, const std::vector<float>& d) {
+            ctx->memcpyHtoD(devData, d.data(), d.size() * sizeof(float));
+            const PxU32 gi = a->getGPUIndex();
+            ctx->memcpyHtoD(devIdx, &gi, sizeof(PxU32));
+            if (!api.setArticulationData(reinterpret_cast<const void*>(devData),
+                                         reinterpret_cast<const PxArticulationGPUIndex*>(devIdx), type, 1))
+            { std::printf("FAIL: setArticulationData returned false\n"); ++failures; }
+        };
+        const PxU32 slotA = A->getGPUIndex(), slotC = C->getGPUIndex();
+        if (slotA != 0 || slotC != 2)
+        { std::printf("FAIL: precondition: slots A=%u C=%u, expected 0 and 2\n", slotA, slotC); ++failures; }
+        step(); step();
+        const PxArticulationGPUAPIMaxCounts mc = api.getArticulationGPUAPIMaxCounts();
+        if (mc.maxLinks != 2 || mc.maxDofs != 1)
+        { std::printf("FAIL: precondition: maxLinks=%u maxDofs=%u, expected 2 and 1\n", mc.maxLinks, mc.maxDofs); ++failures; }
+
+        // (1) REMOVAL.  Slot 0 becomes a hole; the articulations stay in slots 1 and 2.
+        scene->removeArticulation(*A);
+        step();   // markArticulationSlotsEmptyLaunch; at its end slot 0 and A's island node are free
+
+        // (2) eUPDATE_KINEMATIC WITHOUT an index list reaches the slot above the live count (2).
+        const float q = -0.5f;
+        wr(C, WT::eJOINT_POSITION, { q });
+        if (!api.computeArticulationData(NULL, NULL, PxArticulationGPUAPIComputeType::eUPDATE_KINEMATIC, 0))
+        { std::printf("FAIL: computeArticulationData(eUPDATE_KINEMATIC) returned false\n"); ++failures; }
+        const std::vector<float> lp = rd(C, RT::eLINK_GLOBAL_POSE);   // link 1 = floats 7..13
+        std::printf("  C rod after q=%.1f: (%.6f, %.6f)\n", q, lp[11], lp[12]);
+        near("C rod x after eUPDATE_KINEMATIC", lp[11], 10.2f + 0.5f * std::cos(q), 1e-4f);   // 10.7 = skipped
+        near("C rod y after eUPDATE_KINEMATIC", lp[12], 3.0f + 0.5f * std::sin(q), 1e-4f);    // 3.0 = skipped
+
+        // (3) SLOT REUSE.  B takes slot 0 and A's island node, and rests on a slab at y = 0.5.  Its
+        // state is written BEFORE its upload; the upload overwrites it, so the write has no effect --
+        // unless slot 0 still names A: then the walk takes A's record, finds B's shape under the
+        // reused node and puts it at the written pose, 3 m up, for this step.
+        PxArticulationReducedCoordinate* B = physics->createArticulationReducedCoordinate();
+        B->setSleepThreshold(0.0f);
+        PxArticulationLink* bl = addMoveLink(physics, material, B, NULL, PxVec3(-20.0f, 0.5f, 0.0f), PxVec3(0.5f),
+                                             10.0f, true);
+        scene->addArticulation(*B);
+        if (B->getGPUIndex() != slotA)
+        { std::printf("FAIL: precondition: B got slot %u, expected the freed slot %u\n", B->getGPUIndex(), slotA); ++failures; }
+        wr(B, WT::eROOT_GLOBAL_POSE, { 0.0f, 0.0f, 0.0f, 1.0f, -20.0f, 3.5f, 0.0f });
+
+        // (4) The AUTOMATIC update at the start of simulate(): C's base is moved under a box that is
+        // added in the same window, exactly touching.  Skipped: the shapes stay 3 m below for that step.
+        wr(C, WT::eROOT_GLOBAL_POSE, { 0.0f, 0.0f, 0.0f, 1.0f, 10.0f, 6.0f, 0.0f });
+        PxRigidDynamic* R = addDynamic(physics, scene, material, PxBoxGeometry(0.5f, 0.5f, 0.5f),
+                                       boxInertia(PxVec3(0.5f), 1000.0f), 6.7f, 10.0f);
+        R->setSleepThreshold(0.0f);
+        // Node handles are LIFO: R gets a fresh one only if B took A's.
+        if (R->getGPUIndex() != companion->getGPUIndex() + 1)
+        { std::printf("FAIL: precondition: B did not reuse A's island node (R=%u, companion=%u)\n",
+                      R->getGPUIndex(), companion->getGPUIndex()); ++failures; }
+        step();
+        float rv[8] = { POISON, POISON, POISON, POISON, POISON, POISON, POISON, POISON };
+        {
+            ctx->memcpyHtoD(devData, rv, sizeof(rv));
+            const PxU32 gi = R->getGPUIndex();
+            ctx->memcpyHtoD(devIdx, &gi, sizeof(PxU32));
+            if (!api.getRigidDynamicData(reinterpret_cast<void*>(devData),
+                                         reinterpret_cast<const PxRigidDynamicGPUIndex*>(devIdx),
+                                         PxRigidDynamicGPUAPIReadType::eLINEAR_VELOCITY, 1))
+            { std::printf("FAIL: getRigidDynamicData(R) returned false\n"); ++failures; }
+            ctx->memcpyDtoH(rv, devData, sizeof(rv));
+        }
+        const float vB = rd(B, RT::eROOT_LINEAR_VELOCITY)[1];
+        std::printf("  one step later: v_y of the box on C's moved base %.5f, of B %.5f (free fall -0.16350)\n", rv[1], vB);
+        near("v_y of the box on C's teleported base", rv[1], 0.0f, 0.05f);
+        near("v_y of B on its slab (slot and node of A reused)", vB, 0.0f, 0.05f);
+        near("B.y after its first step (the pre-upload write is dropped)", rd(B, RT::eROOT_GLOBAL_POSE)[5], 0.5f, 0.01f);
+
+        // (5) setLocalPose on a LINK shape: the merge's articulation branch.  0.1 m of overlap must
+        // push the link up in the very next step.
+        PxShape* bs = NULL;
+        bl->getShapes(&bs, 1);
+        const float yB0 = rd(B, RT::eROOT_GLOBAL_POSE)[5];
+        bs->setLocalPose(PxTransform(PxVec3(0.0f, -0.1f, 0.0f)));
+        step();
+        const float yB1 = rd(B, RT::eROOT_GLOBAL_POSE)[5];
+        std::printf("  B.y %.6f -> %.6f one step after setLocalPose(-0.1)\n", yB0, yB1);
+        if (!(yB1 > yB0 + 0.001f))
+        { std::printf("FAIL: B was not pushed out in the step after setLocalPose\n"); ++failures; }
+
+        // (6) DIRTY FLAGS.  A GPU root velocity must survive a CPU link + flag upload.
+        PxArticulationLink* f0 = artiLink(F, 0);
+        wr(F, WT::eROOT_LINEAR_VELOCITY, { 3.0f, 0.0f, 0.0f });
+        f0->setMass(20.0f);
+        F->setArticulationFlag(PxArticulationFlag::eDISABLE_SELF_COLLISION, true);
+        step();
+        near("F root v.x after setMass + setArticulationFlag", rd(F, RT::eROOT_LINEAR_VELOCITY)[0], 3.0f, 1e-3f);
+        // ... and the new mass must be the one in use: 1800 N on 20 + 10 kg for one step = +1 m/s
+        // (+1.5 with the old 10 + 10 kg).
+        wr(F, WT::eLINK_FORCE, { 1800.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f });
+        step();
+        near("F root v.x after 1800 N for one step (4.5 = old mass)", rd(F, RT::eROOT_LINEAR_VELOCITY)[0], 4.0f, 5e-3f);
+        wr(F, WT::eLINK_FORCE, { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f });
+        // (7) A moving articulation switched to a fixed base stops at once, root AND tip.
+        const std::vector<float> p0 = rd(F, RT::eLINK_GLOBAL_POSE);
+        F->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
+        step();
+        const std::vector<float> vF = rd(F, RT::eLINK_LINEAR_VELOCITY), p1 = rd(F, RT::eLINK_GLOBAL_POSE);
+        near("F root v.x after eFIX_BASE", vF[0], 0.0f, 1e-4f);
+        near("F tip v.x after eFIX_BASE", vF[3], 0.0f, 1e-4f);
+        near("F tip x after eFIX_BASE", p1[11], p0[11], 1e-4f);
+
+        // (8) RE-ADD A, now with gravity on its rod: one step of a horizontal rod about its end,
+        // qd = -m g l dt / (I_zz + m l^2), I_zz = m/3 (0.5^2 + 0.1^2), l = 0.5  ->  -0.24282 rad/s.
+        artiLink(A, 1)->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, false);
+        scene->addArticulation(*A);
+        step();
+        near("A joint velocity one step after it was added back", rd(A, RT::eJOINT_VELOCITY)[0],
+             -9.81f * 0.5f / 60.0f / (0.26f / 3.0f + 0.25f), 5e-3f);
+
+        ctx->memFree(devIdx); ctx->memFree(devData);
+        scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+        failures += unmappedPenalty();
+        if (failures == 0)
+        {
+            std::printf("[  OK  ] gpu-sdk-step: directapiarti: articulation state set through the direct-GPU API reaches "
+                        "links and shapes across a removal, a slot reuse, link / flag uploads and a re-add\n");
+            return 0;
+        }
+        std::printf("[ FAIL ] gpu-sdk-step: scene 'directapiarti': %d check(s) failed\n", failures);
+        return 2;
+    }
+
+    // PXG_SCENE=cpuupdate (5.13): CPU setters on ALREADY SIMULATED rigid bodies and articulations
+    // under ordinary GPU dynamics (updateBodiesLaunch / updateArticulationsLaunch).  Each setter is
+    // the only change to its body, so nothing else causes the upload.
+    if (!std::strcmp(sceneName, "cpuupdate"))
+    {
+        auto floating = [&](float x, float y) {
+            PxRigidDynamic* b = addDynamic(physics, scene, material, PxBoxGeometry(0.5f, 0.5f, 0.5f),
+                                           boxInertia(PxVec3(0.5f), 1000.0f), y, x);
+            b->setSleepThreshold(0.0f);
+            b->setAngularDamping(0.0f);
+            b->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
+            return b;
+        };
+        PxRigidDynamic* L = floating(0.0f, 10.0f);     // lock
+        L->setLinearVelocity(PxVec3(2.0f, 0.0f, 0.0f));
+        PxRigidDynamic* G = floating(10.0f, 20.0f);    // gravity on, later off
+        G->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, false);
+        PxRigidDynamic* D = floating(20.0f, 1.0f);     // slow depenetration
+        PxRigidDynamic* E = floating(30.0f, 1.0f);     // its twin, default depenetration
+        PxRigidStatic* sD = makeMergeSlab(physics, material, 20.0f);
+        PxRigidStatic* sE = makeMergeSlab(physics, material, 30.0f);
+        scene->addActor(*sD); scene->addActor(*sE);
+        PxArticulationReducedCoordinate* P = makeFloatingPair(physics, material, PxVec3(-10.0f, 5.0f, 0.0f));
+        PxArticulationReducedCoordinate* Q = makeFloatingPair(physics, material, PxVec3(-20.0f, 5.0f, 0.0f));
+        scene->addArticulation(*P);   // slot 0
+        scene->addArticulation(*Q);   // slot 1
+        std::printf("  [  OK  ] scene 'cpuupdate' built: four boxes and two floating articulations\n");
+        if (!std::getenv("PXG_GPU_STEP"))
+        {
+            std::printf("[  OK  ] gpu-sdk-step: cpuupdate pipeline CONSTRUCTED (set PXG_GPU_STEP=1 to step it)\n");
+            scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+            return 0;
+        }
+        const float dt = 1.0f / 60.0f;
+        int failures = 0;
+        auto near = [&](const char* what, float got, float want, float tol) {
+            if (!(std::fabs(got - want) <= tol))
+            { std::printf("FAIL: %s = %.6f, expected %.6f +- %g\n", what, got, want, tol); ++failures; }
+        };
+        auto step = [&](int k) { for (int i = 0; i < k; ++i) { scene->simulate(dt); scene->fetchResults(true); } };
+
+        step(10);
+        near("L.x after 10 free steps", L->getGlobalPose().p.x, 10.0f * 2.0f * dt, 1e-4f);
+        near("G.v_y after 10 free steps", G->getLinearVelocity().y, -9.81f * 10.0f * dt, 1e-3f);
+
+        // One window: the three rigid setters, and P's removal.  The slabs move INTO D and E (0.3 m);
+        // a slab move uploads no body.
+        const float xL = L->getGlobalPose().p.x;
+        L->setRigidDynamicLockFlag(PxRigidDynamicLockFlag::eLOCK_LINEAR_X, true);
+        G->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
+        D->setMaxDepenetrationVelocity(0.5f);
+        sD->setGlobalPose(PxTransform(PxVec3(20.0f, 0.3f, 0.0f)));
+        sE->setGlobalPose(PxTransform(PxVec3(30.0f, 0.3f, 0.0f)));
+        scene->removeArticulation(*P);
+        step(6);
+        const float riseD = D->getGlobalPose().p.y - 1.0f, riseE = E->getGlobalPose().p.y - 1.0f;
+        std::printf("  after 6 steps: D rose %.5f (<= 0.05 = 6 x 0.5 m/s), E (default) rose %.5f\n", riseD, riseE);
+        if (!(riseD > 0.02f && riseD < 0.055f))
+        { std::printf("FAIL: D rose %.5f in 6 steps, expected (0.02, 0.055): 0.5 m/s\n", riseD); ++failures; }
+        if (!(riseE > 0.1f)) { std::printf("FAIL: E rose only %.5f, the twin does not discriminate\n", riseE); ++failures; }
+        near("L.x 6 steps after eLOCK_LINEAR_X (+0.2 = not uploaded)", L->getGlobalPose().p.x, xL, 1e-4f);
+        near("G.v_y 6 steps after eDISABLE_GRAVITY (-2.616 = not uploaded)", G->getLinearVelocity().y,
+             -9.81f * 10.0f * dt, 1e-3f);
+
+        // Q is now active articulation 0 in SLOT 1 (issue #553).  Force through the common COM along x:
+        // 1200 N on 20 kg for one step = 1 m/s.
+        PxArticulationLink* q0 = artiLink(Q, 0);
+        PxArticulationLink* q1 = artiLink(Q, 1);
+        near("Q root v.x before the force", q0->getLinearVelocity().x, 0.0f, 1e-5f);
+        q0->addForce(PxVec3(1200.0f, 0.0f, 0.0f));
+        step(1);
+        near("Q root v.x after 1200 N for one step", q0->getLinearVelocity().x, 1.0f, 5e-3f);
+        // eDIRTY_LINKS: 20 + 10 kg from here.  1800 N = +1 m/s (+1.5 with the old mass).
+        q0->setMass(20.0f);
+        q0->addForce(PxVec3(1800.0f, 0.0f, 0.0f));
+        step(1);
+        near("Q root v.x after setMass(20) + 1800 N (2.5 = old mass)", q0->getLinearVelocity().x, 2.0f, 5e-3f);
+        // eDIRTY_USER_FLAGS: the moving articulation is fixed; root and tip stop at once.
+        const float xT = q1->getGlobalPose().p.x;
+        Q->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
+        step(1);
+        near("Q root v.x after eFIX_BASE", q0->getLinearVelocity().x, 0.0f, 1e-4f);
+        near("Q tip v.x after eFIX_BASE", q1->getLinearVelocity().x, 0.0f, 1e-4f);
+        near("Q tip x after eFIX_BASE", q1->getGlobalPose().p.x, xT, 1e-4f);
+
+        // P is added back with gravity: one step of free fall for both links.
+        for (PxU32 i = 0; i < 2; ++i) artiLink(P, i)->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, false);
+        scene->addArticulation(*P);
+        step(1);
+        near("P root v_y one step after it was added back", artiLink(P, 0)->getLinearVelocity().y, -9.81f * dt, 1e-3f);
+        near("P tip v_y one step after it was added back", artiLink(P, 1)->getLinearVelocity().y, -9.81f * dt, 1e-3f);
+
+        scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+        failures += unmappedPenalty();
+        if (cpuControl)
+        {
+            std::printf("[ control ] gpu-sdk-step: cpuupdate CPU control run (%d check(s) failed), not scored\n", failures);
+            return 0;
+        }
+        if (failures == 0)
+        {
+            std::printf("[  OK  ] gpu-sdk-step: cpuupdate: lock flags, gravity flag, depenetration limit, link mass and "
+                        "fixed-base switches reach the GPU in the next step\n");
+            return 0;
+        }
+        std::printf("[ FAIL ] gpu-sdk-step: scene 'cpuupdate': %d check(s) failed\n", failures);
+        return 2;
+    }
+
     // PXG_SCENE=directapimerge (P9.95): mergeTransformCacheAndBoundArrayChanges, the
     // direct-GPU API's between-steps merge of new and re-inserted shapes.  The three
     // lanes are described at buildDirectApiMergeScene.
@@ -13956,7 +14519,7 @@ int main()
             if (i == W1_AFTER)
             {
                 // W1: G2 under B and two far decoys (isNew records, from == to), and G1
-                // re-inserted under a new element id (a device-to-device record).
+                // re-inserted under a new element id (static: an eCOPY_FROM_CPU record).
                 scene->addActor(*makeMergeSlab(physics, material, -30.0f));
                 scene->addActor(*makeMergeSlab(physics, material, 60.0f));
                 scene->addActor(*makeMergeSlab(physics, material, 90.0f));
@@ -13966,7 +14529,7 @@ int main()
             if (i == W2_AFTER)
             {
                 cVy60 = bodyVy(ms.C);
-                // W2: C re-inserted (a device-to-device record for a dynamic body).
+                // W2: C re-inserted (an eCOMPUTE_FROM_GPU_POSE record for a dynamic body).
                 if (!scene->resetFiltering(*ms.C))
                 { std::printf("FAIL: resetFiltering(C) returned false\n"); ++failures; }
             }
@@ -14239,8 +14802,8 @@ int main()
         near("Q.q.z", std::fabs(Qc(5, 2)), std::sin(0.5f * angQ), 2e-3f);
         near("Q.q.w", std::fabs(Qc(5, 3)), std::cos(0.5f * angQ), 2e-3f);
         near("R.y", P(6, 1), yFree61, 2e-3f); near("R.x", P(6, 0), 14.0f, 1e-5f);
-        failures += unmappedPenalty();
         scene->release(); physics->release(); cudaCtx->release(); foundation->release();
+        failures += unmappedPenalty(); // the bridge reports at context release
         if (failures == 0)
         {
             std::printf("[  OK  ] gpu-sdk-step: all five direct-API setters and both acceleration getters "
@@ -14582,6 +15145,9 @@ int main()
                        "          particleapply                           (P9.95: edited particle buffers ingested by buffer flags, direct-API scene)\n"
                        "          softbodydata                            (P9.95: softbody sim buffers written + markDirty)\n"
                        "          directapimerge                          (P9.95: shapes added / re-inserted between steps -> mergeTransformCacheAndBoundArrayChanges)\n"
+                       "          directapimove                           (5.13: kinematic targets, setGlobalPose / setLocalPose, idle teleport, copyContactData)\n"
+                       "          directapiarti                           (5.13: articulations under the direct-GPU API across removal and re-add)\n"
+                       "          cpuupdate                               (5.13: CPU setters on already simulated bodies and articulations)\n"
                        "          sdfquery                                (P9.95: PxDirectGPUAPI::evaluateSDFDistances -> evaluatePointDistancesSDFBatch)\n"
                        "          particle2                               (P9.99b: TWO PBD particle systems; PXG_P2_ARM=split|fluid|apply|push|remove)\n"
                        "  modes:  PXG_SCENE=particle       + PXG_PARTICLE_STARTY=<y>      (the settling bag)\n"
