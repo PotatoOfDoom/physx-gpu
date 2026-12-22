@@ -2822,7 +2822,10 @@ updateArticulationsBda): jede Szene fällt an der erwarteten Stelle durch.
 **Szenen.** Voller Sweep device-local über die bisherigen 99 Zeilen: 99/99 + Refusal-Kontrolle. Die sechs neuen Zeilen
 einzeln (Sweep jetzt 105) und `directapiwrite` TGS/PGS: ok in beiden Speichermodi mit `PXG_REQUIRE_MAPPED=1`.
 
-**Offizieller Build.** noch nicht gelaufen.
+**Offizieller Build.** `generate_projects.sh` + Release-Build für `linux-gcc-vulkan` und `linux-clang-vulkan`
+(`-Weverything -Werror`) ohne Warnung. Zehn GPU-Snippets headless auf llvmpipe gegen die clang-Libs (je 20 Frames,
+ohne `RENDER_SNIPPET`): Ende sauber, keine Meldung der Bridge. SnippetSDF steht upstream auf `gUseGPU = false`;
+mit eingeschalteter GPU 60 Frames, 100 Körper, alle Posen endlich. Die Snippets prüfen selbst keine Physik.
 
 **Offen.**
 - Echte Hardware und Windows/MSVC unter 5.13 ungetestet.
@@ -2901,7 +2904,7 @@ alte 5.6.1-Artefakte in `bin/` vorher löschen). Windows/MSVC und echte Hardware
 - `helperUniformity`: Mindestanzahl `closestPtPointTriangle2` 19 → 18 (die stillgelegte fcPrim2-Fixture trug
   eine Kopie; grün war die Prüfung vorher nur wegen eines liegengebliebenen `fcPrim2.spv`).
 - Upstream-5.12-Fehler (dokumentiert): in `physx/CMakeLists.txt` greift `option(PX_GENERATE_GPU_PROJECTS ON)`
-  vor den Preset-Schaltern, ein frisches `-DPHYSX_PRESET=*-cpu-only` aktiviert trotzdem CUDA.
+  vor den Preset-Schaltern, ein frisches `-DPHYSX_PRESET=*-cpu-only` aktiviert trotzdem CUDA. (In 5.13 behoben.)
 
 ## Artikulation, Tranche C — Soft-Body-Anhänge an Starrkörper und Links
 
