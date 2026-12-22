@@ -74,19 +74,24 @@ struct MemCopyParams
 ConstantBuffer<MemCopyParams> gParams;
 
 // mirrors MemCopyBalanced / copyBalanced<COPY_KERNEL_WARPS_PER_BLOCK>()
+//
+// CUDA launches one block per descriptor.  The host caps the grid at 65535 (Vulkan's
+// guaranteed maxComputeWorkGroupCount[0]), so each group strides over the descriptors;
+// at a grid >= count this is the CUDA kernel, one descriptor per group.  The copies of
+// a batch are unordered in CUDA as well.
 [shader("compute")]
 [numthreads(BLOCK_SIZE, 1, 1)]
 void MemCopyBalanced(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
 {
-    if (groupId.x >= gParams.count)
-        return;
+    for (uint descIndex = groupId.x; descIndex < gParams.count; descIndex += WorkgroupCount().x)
+    {
+        const PxgCopyDesc desc = (Ptr<PxgCopyDesc>(gParams.descs))[descIndex];
 
-    const PxgCopyDesc desc = (Ptr<PxgCopyDesc>(gParams.descs))[groupId.x];
+        Ptr<uint> src = Ptr<uint>(desc.source);
+        Ptr<uint> dst = Ptr<uint>(desc.dest);
+        const uint size = uint(desc.bytes) / 4; // size is in bytes, we're copying words
 
-    Ptr<uint> src = Ptr<uint>(desc.source);
-    Ptr<uint> dst = Ptr<uint>(desc.dest);
-    const uint size = uint(desc.bytes) / 4; // size is in bytes, we're copying words
-
-    for (uint a = groupThreadId.x; a < size; a += BLOCK_SIZE)
-        dst[a] = src[a];
+        for (uint a = groupThreadId.x; a < size; a += BLOCK_SIZE)
+            dst[a] = src[a];
+    }
 }

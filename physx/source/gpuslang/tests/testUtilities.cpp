@@ -128,30 +128,38 @@ PXG_TEST(memCopyBalanced_randomDescriptors)
     PXG_CHECK_MSG(shim.memAlloc(&ddescs, descs.size() * sizeof(CopyDesc)) == PxgResult::Success, "memAlloc descs");
     PXG_CHECK_MSG(shim.memcpyHtoD(ddescs, descs.data(), descs.size() * sizeof(CopyDesc)) == PxgResult::Success, "HtoD descs");
 
-    const MemCopyParams params = { ddescs, uint32_t(descs.size()) };
-    PXG_CHECK_MSG(shim.launchKernel(0, uint32_t(descs.size()), 1, 1, &params, sizeof(params)) == PxgResult::Success,
-                  "launchKernel MemCopyBalanced through BDA marshalling");
-    shim.streamSynchronize();
-
-    std::vector<uint32_t> gpuDst(numWords, 0);
-    PXG_CHECK_MSG(shim.memcpyDtoH(gpuDst.data(), ddst, numWords * 4) == PxgResult::Success, "DtoH dst");
-
     // reference
     std::vector<uint32_t> refDst = dstOriginal;
     for (const Range& r : ranges)
         std::memcpy(refDst.data() + r.destWord, src.data() + r.srcWord, size_t(r.words) * 4);
 
-    size_t mismatches = 0;
-    for (uint32_t i = 0; i < numWords; ++i)
+    // One group per descriptor (the engine's grid), then grids smaller than the count:
+    // the host caps the grid at 65535 and the group-stride loop must cover the rest.
+    const MemCopyParams params = { ddescs, uint32_t(descs.size()) };
+    const uint32_t grids[] = { uint32_t(descs.size()), 7u, 1u };
+    PXG_CHECK_MSG(descs.size() > 7, "the small grids must need the stride loop");
+    for (uint32_t grid : grids)
     {
-        if (gpuDst[i] != refDst[i])
+        PXG_CHECK_MSG(shim.memcpyHtoD(ddst, dstOriginal.data(), numWords * 4) == PxgResult::Success, "HtoD dst");
+        PXG_CHECK_MSG(shim.launchKernel(0, grid, 1, 1, &params, sizeof(params)) == PxgResult::Success,
+                      "launchKernel MemCopyBalanced through BDA marshalling (grid %u)", grid);
+        shim.streamSynchronize();
+
+        std::vector<uint32_t> gpuDst(numWords, 0);
+        PXG_CHECK_MSG(shim.memcpyDtoH(gpuDst.data(), ddst, numWords * 4) == PxgResult::Success, "DtoH dst");
+
+        size_t mismatches = 0;
+        for (uint32_t i = 0; i < numWords; ++i)
         {
-            if (mismatches < 5)
-                PXG_CHECK_MSG(false, "dst[%u]: gpu=%08x ref=%08x", i, gpuDst[i], refDst[i]);
-            ++mismatches;
+            if (gpuDst[i] != refDst[i])
+            {
+                if (mismatches < 5)
+                    PXG_CHECK_MSG(false, "grid %u dst[%u]: gpu=%08x ref=%08x", grid, i, gpuDst[i], refDst[i]);
+                ++mismatches;
+            }
         }
+        PXG_CHECK_MSG(mismatches == 0, "grid %u: %zu mismatched words", grid, mismatches);
     }
-    PXG_CHECK_MSG(mismatches == 0, "%zu mismatched words", mismatches);
 
     shim.memFree(dsrc);
     shim.memFree(ddst);

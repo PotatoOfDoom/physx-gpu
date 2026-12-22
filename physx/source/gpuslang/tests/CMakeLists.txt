@@ -594,7 +594,9 @@ set(PXG_TEST_SOURCES
     # 5.12: gpucommon's PxgMemoryManager (createPxgMemoryManager), which the heap
     # allocator manager now takes by reference; it allocates through the
     # PxCudaContext and therefore through the Vulkan context.
-    ${GPUSLANG_ROOT}/../gpucommon/src/PxgMemoryManager.cpp)
+    ${GPUSLANG_ROOT}/../gpucommon/src/PxgMemoryManager.cpp
+    # 5.13: PxgCudaBroadPhaseSap::sortBuffer sorts the pairs with Cm::RadixSort.
+    ${GPUSLANG_ROOT}/../common/src/CmRadixSort.cpp)
 add_executable(gpuslang-tests ${PXG_TEST_SOURCES})
 target_link_libraries(gpuslang-tests PRIVATE gpuslang-backend physx-foundation ${CMAKE_DL_LIBS})
 # PXG_NO_CUDA_TOOLKIT lets the real CudaKernelWrangler.cpp compile without <cuda.h>
@@ -1051,7 +1053,8 @@ set(PXG_HLSL_ENTRIES
     "scan4x4:scanPerBlockKernel4x4" "scan4x4:addBlockSumsKernel4x4"
     "radixFourBit:radixFourBitCountPerBlockKernel" "radixFourBit:radixFourBitReorderKernel"
     "reorderData:reorderKernel"
-    "memCopy:MemCopyBalanced"
+    # memCopy:MemCopyBalanced left with 5.13: its group-stride loop (the host caps the
+    # grid at 65535) needs WorkgroupCount(), which has no cs_6_0 lowering.
     "clampValues:clampMaxValue" "clampValues:clampMaxValues"
     # P9.61: only `interleaveBuffers` remains.  The other five skinning entries now
     # carry the CUDA's covering loop, and its stride is `WorkgroupCount().x *

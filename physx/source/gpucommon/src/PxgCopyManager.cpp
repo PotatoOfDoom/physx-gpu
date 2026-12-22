@@ -100,7 +100,14 @@ void PxgCopyManager::dispatchCopy(CUstream stream, PxCudaContextManager* cudaCon
 		return;
 	
 	PxU32 numWarpsPerBlock = COPY_KERNEL_WARPS_PER_BLOCK;
+#ifdef PXG_NO_CUDA_TOOLKIT
+	// Slang/Vulkan port: the grid is capped at 65535, Vulkan's guaranteed maxComputeWorkGroupCount[0]
+	// (the bridge refuses a larger grid, which would drop every copy of the batch, e.g. the kinematic
+	// targets of a step); the group-stride loop in memCopy.slang covers the remaining descriptors.
+	PxU32 numBlocks = PxMin(numDescs, 65535u);
+#else
 	PxU32 numBlocks = numDescs;
+#endif
 	PxU32 numExtraShared = cudaContextManager->supportsArchSM30() ? 0 : numWarpsPerBlock * WARP_SIZE * sizeof(PxU32);
 
 	CUfunction kernelFunction = kernelWrangler->getCuFunction(PxgKernelIds::MEM_COPY_BALANCED_KERNEL);
