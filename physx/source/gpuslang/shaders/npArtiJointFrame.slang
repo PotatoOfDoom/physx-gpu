@@ -352,8 +352,13 @@ void jcalcRecomputeRecord(uint64_t a, float invLengthScale, bool confiDirty, boo
     Ptr<float> cfmScale = Ptr<float>(artiPtrField(a, PXG_ARTI_CFM_SCALE));
     Ptr<float> cfms = Ptr<float>(artiPtrField(a, PXG_ARTI_CFMS));
 
+    // 5.13: the cfm scales come from the link records, which change with the
+    // configuration AND with dirty links.
+    const bool cfmScaleDirty = confiDirty
+        || (artiU32Field(a, PXG_ARTI_DATA_UPDATE_DIRTY) & PXG_ARTI_DIRTY_LINKS) != 0u;
+
     // the root, whose cfm is zero when the base is fixed
-    if (confiDirty)
+    if (cfmScaleDirty)
         cfmScale[0] = fixBase ? 0.0f
             : asfloat((Ptr<uint>(links + PXG_ARTI_LINK_CFM_SCALE))[0]) * invLengthScale;
     if (dataDirty)
@@ -412,7 +417,7 @@ void jcalcRecomputeRecord(uint64_t a, float invLengthScale, bool confiDirty, boo
 
         jointOffsets[linkID] = offset;
 
-        if (confiDirty)
+        if (cfmScaleDirty)
             cfmScale[linkID] = asfloat((Ptr<uint>(links + uint64_t(linkID) * PXG_ARTI_LINK_SIZE
                                                   + PXG_ARTI_LINK_CFM_SCALE))[0]) * invLengthScale;
         if (dataDirty)
@@ -420,8 +425,8 @@ void jcalcRecomputeRecord(uint64_t a, float invLengthScale, bool confiDirty, boo
                                               + PXG_ARTI_LINK_PROP_INV_MASS))[0]) * cfmScale[linkID];
     }
 
-    // confiDirty is cleared; updateDirty deliberately is NOT -- the CUDA holds on
-    // to it until the block copy in phase C has consumed it.
+    // confiDirty is cleared; updateDirty deliberately is NOT -- the block copy that
+    // follows (the full rebuild or the phase C refresh) resets it.
     artiStoreU8Field(a, PXG_ARTI_DATA_CONFI_DIRTY, 0u);
 }
 
@@ -533,6 +538,12 @@ void jcalcFillRootLinkAndBitFields(uint64_t a, uint64_t linkBlocks, uint64_t bit
     // the root has no inbound joint, so its dof count is zero by definition and
     // is written rather than copied
     abStoreU8(root, PXG_AB_LINK_mDofs, lane, 0u);
+    // 5.13: the root has no parent link either.  DY_ARTICULATION_LINK_NONE
+    abStoreU32(root, PXG_AB_LINK_mParents, lane, 0xFFFFFFFFu);
+    abStoreU32(root, PXG_AB_LINK_mJointOffset, lane, 0u);
+    abStoreF32(root, PXG_AB_LINK_mRw_x, lane, 0.0f);
+    abStoreF32(root, PXG_AB_LINK_mRw_y, lane, 0.0f);
+    abStoreF32(root, PXG_AB_LINK_mRw_z, lane, 0.0f);
 
     abStoreF4(root, PXG_AB_LINK_mLinDampingX_AngDampingY_maxLinVelSqZ_maxAngVelSqW, lane,
               float4(asfloat(artiU32Field(links, PXG_AR_LINK_linearDamping)),
@@ -1050,7 +1061,7 @@ void jcalcRefreshBlocks(uint64_t a, uint64_t linkBlocks, uint64_t dofBlocks,
     // the tendon and mimic-joint refreshes hang off the bits masked out above and
     // are separate subsystems; they are not part of this tranche.
 
-    // updateDirty is cleared here, and only here -- phase A left it set on purpose
+    // updateDirty is cleared here (and by the full rebuild) -- phase A left it set on purpose
     (Ptr<uint>(a + PXG_ARTI_DATA_UPDATE_DIRTY))[0] = 0u;
 }
 
@@ -2012,6 +2023,9 @@ void computeUnconstrainedVelocities1TLaunch(uint3 groupThreadId : SV_GroupThread
         // becomes "load-bearing" the moment either guard is changed upstream --
         // not because a mutant can tell the difference.  One cannot.
         abStoreU32(artiBlock, PXG_AB_mFlags, lane, artiU8Field(a, PXG_ARTI_DATA_FLAGS));
+
+        // 5.13: the full rebuild above covers every updateDirty bit.
+        (Ptr<uint>(a + PXG_ARTI_DATA_UPDATE_DIRTY))[0] = 0u;
     }
     else if (dataDirty)
     {

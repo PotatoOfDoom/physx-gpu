@@ -776,8 +776,11 @@ inline void aiMirrorEx(uint32_t* isSlabDirty, float* impulses,
 // P8.101a: the averageLinkImpulsesAndPropagate2 mirror
 // (articulationImpulseResponse.cuh:263-385) — the PARTIAL per-partition
 // propagate: slab-average (gated on eHAS_IMPULSES), then the bitfield walk
-// down to the COMMON NODE (break exits only the current word — the engine's
-// own spelling), then the cached common-node deltaV.  The hop is the same
+// down to the COMMON NODE (5.13: reaching it ends the WHOLE upward walk; up to
+// 5.12 the break left only the current word, so a common node in word >= 1 let
+// its ancestors in the lower words be propagated too), then the cached
+// common-node deltaV.  skippedLowerBits counts the lower-word path bits which
+// that stop leaves alone -- the bits the 5.12 spelling would have walked.  The hop is the same
 // aiPropagateImpulse the full walk uses; the 6x6 response goes through the
 // ENGINE's loadSpatialMatrix + PxSpatialMatrix::operator*.
 // ===========================================================================
@@ -791,7 +794,7 @@ inline void aiMirror2(uint32_t* isSlabDirty, float* impulses,
                       uint32_t maxLinks, uint32_t nbArticulations, uint32_t nbSlabs,
                       float scale, const uint64_t* pathToRootWords, uint32_t wordSize,
                       uint32_t commonNode, uint32_t dirtyFlags, uint32_t lane,
-                      uint32_t& slabHits, uint32_t& walkHits, uint32_t& lowerWordHits)
+                      uint32_t& slabHits, uint32_t& walkHits, uint32_t& skippedLowerBits)
 {
     using physx::Cm::UnAlignedSpatialVector;
 
@@ -826,7 +829,8 @@ inline void aiMirror2(uint32_t* isSlabDirty, float* impulses,
         }
     }
 
-    for (int32_t j = int32_t(wordSize) - 1; j >= 0; --j)
+    bool reachedCommonNode = false;
+    for (int32_t j = int32_t(wordSize) - 1; j >= 0 && !reachedCommonNode; --j)
     {
         const uint32_t bitOffset = uint32_t(j) * 64u;
         uint64_t word = pathToRootWords[size_t(j) * 32 + lane];
@@ -837,8 +841,13 @@ inline void aiMirror2(uint32_t* isSlabDirty, float* impulses,
                 const uint32_t bitIndex = aiHighestBit64(word);
                 const uint32_t index = bitIndex + bitOffset;
                 if (index == commonNode)
-                    break;   // only THIS word's loop ends
-                if (bitOffset == 0 && commonNode >= 64u) ++lowerWordHits;
+                {
+                    reachedCommonNode = true;   // the lower words stay unwalked
+                    for (int32_t lower = 0; lower < j; ++lower)
+                        skippedLowerBits += uint32_t(
+                            __builtin_popcountll(pathToRootWords[size_t(lower) * 32 + lane]));
+                    break;
+                }
                 word &= ~(uint64_t(1) << bitIndex);
 
                 ++walkHits;

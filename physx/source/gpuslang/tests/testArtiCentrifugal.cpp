@@ -37,7 +37,10 @@
 // overwriting the coriolis vectors slot by slot in exactly the order that
 // makes the alias sound), the upper-only jVel clamp against
 // maxJointVelocity (some seeded joint velocities EXCEED their cap, some are
-// NEGATIVE and pass through untouched), motionVelocities[1..] as an
+// NEGATIVE and pass through untouched), 5.13: that cap indexed by the dof's
+// AXIS, maxJointVelocity[dofIds[dof]], not by the dof (rotated dofIds and six
+// distinct caps per joint; the dofs whose clamp tells the two apart are
+// counted), motionVelocities[1..] as an
 // OBSERVABLE OUTPUT (link 0 a live input), the crossed zA halves, the
 // lane-0 staging.  5.12: the rootMotion argument is gone (rootDof = fixBase ?
 // 0 : 6, output pitch maxDofs + 6, no root-acceleration recompute: the
@@ -54,6 +57,7 @@
 #include "CmUtils.h"
 #include "pxgArtiLinkRwRef.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -86,6 +90,9 @@ const uint32_t CF_R_WORLD_INERTIA = 160, CF_R_BODY2WORLDS = 176, CF_R_PARENTS = 
 const uint32_t CF_R_MOTION_MATRIX = 208, CF_R_LINK_PROPS = 240;
 const uint32_t CF_JOINT_CORE_SIZE = 512;
 const uint32_t CF_JOINT_MAX_VEL = 464;   // PXG_AR_JOINT_maxJointVelocity (5.12)
+const uint32_t CF_JOINT_DOF_IDS = 488;   // PxU8 dofIds[6], dof -> axis
+static_assert(offsetof(physx::Dy::ArticulationJointCore, maxJointVelocity) == CF_JOINT_MAX_VEL, "maxJointVelocity pin");
+static_assert(offsetof(physx::Dy::ArticulationJointCore, dofIds) == CF_JOINT_DOF_IDS, "dofIds pin");
 const uint32_t CF_MAX_LINKS = 6;
 const uint32_t CF_MAX_DOFS = 12;
 
@@ -132,9 +139,14 @@ static physx::PxVec4 cfInvIM(uint32_t rec, uint32_t link)
 }
 // caps: modest positive values; velocities cycle above/below/negative so the
 // upper-only clamp shows in all three regimes
-static float cfMaxVel(uint32_t rec, uint32_t link, uint32_t dof)
+// (5.13) one cap per AXIS, all six distinct, and the axis a dof drives
+static float cfMaxVel(uint32_t rec, uint32_t link, uint32_t axis)
 {
-    return 1.0f + 0.5f * float((rec + link + dof) % 4u);
+    return 1.0f + 0.25f * float((rec + link + axis) % 6u);
+}
+static uint32_t cfDofId(uint32_t rec, uint32_t link, uint32_t dof)
+{
+    return (rec + 2u * link + 1u + dof) % 6u;
 }
 static float cfJointVel(uint32_t rec, uint32_t gdof)
 {
@@ -212,11 +224,13 @@ static void cfSeed(CfArena& A, uint32_t salt)
                 for (uint32_t c = 0; c < 6; ++c)
                     A.motion[(size_t(r) * CF_MAX_LINKS + l) * 20 + d * 6 + c] =
                         cf(r, 300u + l * 20u + d * 6u + c + salt);
-                float mv = cfMaxVel(r, l, d);
-                std::memcpy(A.jointCores.data()
-                                + (size_t(r) * CF_MAX_LINKS + l) * CF_JOINT_CORE_SIZE
-                                + CF_JOINT_MAX_VEL + d * 4,
-                            &mv, 4);
+            }
+            uint8_t* jc = A.jointCores.data() + (size_t(r) * CF_MAX_LINKS + l) * CF_JOINT_CORE_SIZE;
+            for (uint32_t axis = 0; axis < 6; ++axis)
+            {
+                const float mv = cfMaxVel(r, l, axis);
+                std::memcpy(jc + CF_JOINT_MAX_VEL + axis * 4, &mv, 4);
+                jc[CF_JOINT_DOF_IDS + axis] = uint8_t(cfDofId(r, l, axis));
             }
         }
     }
@@ -239,7 +253,7 @@ static physx::Dy::SpatialMatrix cfLoadSM(const float* p)
 }
 static void cfStoreSM(float* p, const physx::Dy::SpatialMatrix& m) { std::memcpy(p, &m, 108); }
 
-static void cfMirror(CfArena& W)
+static void cfMirror(CfArena& W, uint32_t& axisClamps)
 {
     using physx::Dy::FeatherstoneArticulation;
     for (uint32_t job = 0; job < CF_NB_JOBS; ++job)
@@ -281,9 +295,11 @@ static void cfMirror(CfArena& W)
             UnAlignedSpatialVector deltaV = UnAlignedSpatialVector::Zero();
             for (uint32_t d = 0; d < nbDof(l); ++d)
             {
-                const float maxV = cfMaxVel(r, l, d);
+                const float maxV = cfMaxVel(r, l, cfDofId(r, l, d));
                 const float v = jv[jointOff(l) + d];
                 const float jVel = v < maxV ? v : maxV;
+                const float dofCap = cfMaxVel(r, l, d);
+                if (jVel != (v < dofCap ? v : dofCap)) ++axisClamps;
                 deltaV += motionVec(l, d).rotate(b2w(l)) * jVel;
             }
             vel.top += deltaV.top;
@@ -388,7 +404,11 @@ static size_t cfRun(PxgCudaShim& shim, uint32_t salt)
     CfArena A;
     cfSeed(A, salt);
     CfArena W = A;
-    cfMirror(W);
+    uint32_t axisClamps = 0;
+    cfMirror(W, axisClamps);
+    std::printf("[ info ] cf salt=%u: %u dofs clamped differently by axis than by dof index\n",
+                salt, axisClamps);
+    PXG_CHECK_MSG(axisClamps > 8, "the axis-indexed velocity cap is not observable");
 
     std::vector<PxgDevicePtr> bufs;
     auto up = [&](const void* p, size_t n) {

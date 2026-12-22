@@ -71,14 +71,29 @@ static float planeDist(F4 pl, V3 p) { return pl.x * p.x + pl.y * p.y + pl.z * p.
 static uint32_t popc(uint32_t x) { uint32_t c = 0; while (x) { c += x & 1u; x >>= 1; } return c; }
 static uint32_t lowestSetIndex(uint32_t x) { uint32_t i = 0; while ((x & 1u) == 0u) { x >>= 1; ++i; } return i; }
 static uint32_t asU32(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+// bit equality, except that any two NaNs agree (only the 5.13 NaN cases produce one)
+static bool sameF(float a, float b) { return asU32(a) == asU32(b) || (std::isnan(a) && std::isnan(b)); }
+static bool sameF4(F4 a, F4 b) { return sameF(a.x, b.x) && sameF(a.y, b.y) && sameF(a.z, b.z) && sameF(a.w, b.w); }
+
+// Wrong minSep handling, which family J must tell apart from the CUDA: bits 1/2/4 =
+// phase 1/2/3 ignores minSep (all three: 5.12), 8 = drops a contact AT minSep,
+// 16 = the non-inverted `sep >= minSep`, which drops a NaN.  0 = the CUDA.
+static int gMinSepVariant = 0;
 
 // exact CPU transcription of ctPolyClip; appends (pos,sep) to `out`
 struct WarpRef { std::vector<F4> out; uint32_t count; };
-static void addContactsRef(WarpRef& wp, uint32_t flags, const V3 pos[32], const float sep[32], float maxSep)
+static void addContactsRef(WarpRef& wp, int phase, uint32_t flags, const V3 pos[32], const float sep[32],
+                           float minSep, float maxSep)
 {
     uint32_t keep = 0u;
     for (uint32_t L = 0; L < 32; ++L)
-        if ((flags & (1u << L)) && !(sep[L] > maxSep)) keep |= (1u << L);
+    {
+        bool below = sep[L] < minSep;    // 5.13; inverted below, so a NaN is kept
+        if (gMinSepVariant & (1 << (phase - 1))) below = false;
+        if (gMinSepVariant & 8) below = sep[L] <= minSep;
+        if (gMinSepVariant & 16) below = !(sep[L] >= minSep);
+        if ((flags & (1u << L)) && !(sep[L] > maxSep) && !below) keep |= (1u << L);
+    }
     const uint32_t entry = wp.count;
     uint32_t added = 0u;
     for (uint32_t L = 0; L < 32; ++L)
@@ -90,7 +105,7 @@ static void addContactsRef(WarpRef& wp, uint32_t flags, const V3 pos[32], const 
     wp.count = entry + added;
 }
 
-static WarpRef polyClipRef(F4 plane0, F4 plane1, V3 axis, float maxSep, uint32_t nbVerts0,
+static WarpRef polyClipRef(F4 plane0, F4 plane1, V3 axis, float minSep, float maxSep, uint32_t nbVerts0,
                            uint32_t initContacts, const std::vector<V3>& poly0, const V3 tri[3])
 {
     WarpRef wp; wp.out.assign(NUM_TMP, { -777, -777, -777, -777 }); wp.count = initContacts;
@@ -133,7 +148,7 @@ static WarpRef polyClipRef(F4 plane0, F4 plane1, V3 axis, float maxSep, uint32_t
     for (uint32_t L = 0; L < 32; ++L) if (L >= nbVerts0) { in1[L] = 0; out1[L] = 0; }
     uint32_t band = 0xffffffffu;
     for (uint32_t L = 0; L < 32; ++L) band &= ~out1[L];
-    { V3 pos[32]; float sep[32]; for (uint32_t L = 0; L < 32; ++L) { pos[L] = mulAdd(v1[L], -s1[L], axis); sep[L] = s1[L]; } addContactsRef(wp, band & 7u, pos, sep, maxSep); }
+    { V3 pos[32]; float sep[32]; for (uint32_t L = 0; L < 32; ++L) { pos[L] = mulAdd(v1[L], -s1[L], axis); sep[L] = s1[L]; } addContactsRef(wp, 1, band & 7u, pos, sep, minSep, maxSep); }
     bool anyOut1 = false; for (uint32_t L = 0; L < 32; ++L) if (out1[L] != 0u) anyOut1 = true;
     if (!anyOut1) return wp;
     uint32_t e1cross[32];
@@ -168,7 +183,7 @@ static WarpRef polyClipRef(F4 plane0, F4 plane1, V3 axis, float maxSep, uint32_t
     uint32_t flag2 = 0u;
     for (uint32_t L = 0; L < nbVerts0; ++L) if (out0[L] == 0u) flag2 |= (1u << L);
     flag2 &= (1u << nbVerts0) - 1u;
-    { V3 pos[32]; float sep[32]; for (uint32_t L = 0; L < 32; ++L) { pos[L] = v0[L]; sep[L] = s0[L]; } addContactsRef(wp, flag2, pos, sep, maxSep); }
+    { V3 pos[32]; float sep[32]; for (uint32_t L = 0; L < 32; ++L) { pos[L] = v0[L]; sep[L] = s0[L]; } addContactsRef(wp, 2, flag2, pos, sep, minSep, maxSep); }
     bool anyOut0 = false; for (uint32_t L = 0; L < nbVerts0; ++L) if (out0[L] != 0u) anyOut0 = true;
     if (!anyOut0) return wp;
     uint32_t e0cross[32];
@@ -211,7 +226,7 @@ static WarpRef polyClipRef(F4 plane0, F4 plane1, V3 axis, float maxSep, uint32_t
         }
         uint32_t flag3 = 0u;
         for (uint32_t L = 0; L < 32; ++L) if (c[L] & lsb) flag3 |= (1u << L);
-        addContactsRef(wp, flag3, pos, sep, maxSep);
+        addContactsRef(wp, 3, flag3, pos, sep, minSep, maxSep);
         a &= (a - 1u);
     }
     return wp;
@@ -226,6 +241,7 @@ PXG_TEST(npConvexPolyClip_clip)
     std::vector<uint32_t> nbList;
 
     size_t nP1 = 0, nP2 = 0, nP3 = 0, nEmpty = 0;
+    size_t nVariantLost[5] = {};   // tests that tell minSep variant 1 << v from the CUDA
 
     auto emit = [&](const std::vector<V3>& poly0, const V3 tri[3], float zOff, float maxSep, uint32_t initC)
     {
@@ -243,15 +259,15 @@ PXG_TEST(npConvexPolyClip_clip)
         PcIn e;
         e.plane0 = plane0; e.plane1 = plane1;
         e.axis = { axis.x, axis.y, axis.z, maxSep };
-        e.cfg = { nb, initC, 0, 0 };
+        e.cfg = { nb, initC, asU32(-FLT_MAX), 0 };   // no lower bound
         in.push_back(e);
-        ref.push_back(polyClipRef(plane0, plane1, axis, maxSep, nb, initC, poly0, tri3));
+        ref.push_back(polyClipRef(plane0, plane1, axis, -FLT_MAX, maxSep, nb, initC, poly0, tri3));
         nbList.push_back(nb);
     };
 
     // general emitter with EXPLICIT plane0/plane1/axis (non-degenerate dnoms)
     auto emitG = [&](const std::vector<V3>& poly0, const V3 tri[3], F4 plane0, F4 plane1,
-                     V3 axis, float maxSep, uint32_t initC)
+                     V3 axis, float maxSep, uint32_t initC, float minSep = -FLT_MAX)
     {
         const uint32_t nb = (uint32_t)poly0.size();
         for (uint32_t i = 0; i < MAXV; ++i)
@@ -260,10 +276,17 @@ PXG_TEST(npConvexPolyClip_clip)
         PcIn e;
         e.plane0 = plane0; e.plane1 = plane1;
         e.axis = { axis.x, axis.y, axis.z, maxSep };
-        e.cfg = { nb, initC, 0, 0 };
+        e.cfg = { nb, initC, asU32(minSep), 0 };
         in.push_back(e);
-        ref.push_back(polyClipRef(plane0, plane1, axis, maxSep, nb, initC, poly0, tri));
+        ref.push_back(polyClipRef(plane0, plane1, axis, minSep, maxSep, nb, initC, poly0, tri));
         nbList.push_back(nb);
+        for (uint32_t v = 0; v < 5; ++v)
+        {
+            gMinSepVariant = 1 << v;
+            const WarpRef w = polyClipRef(plane0, plane1, axis, minSep, maxSep, nb, initC, poly0, tri);
+            gMinSepVariant = 0;
+            if (w.count != ref.back().count) ++nVariantLost[v];
+        }
     };
 
     // varied axis-aligned squares/rects vs triangles.  The triangle is anchored
@@ -361,6 +384,65 @@ PXG_TEST(npConvexPolyClip_clip)
         emitG(rect, tri, plane0, plane1, axis, maxSep, initC);
     }
 
+    // family J (5.13): an effective minSep, `!(sep < minSep)` in addContacts.
+    // Random part: tilted planes whose separations straddle the bound.
+    for (uint32_t iter = 0; iter < 300; ++iter)
+    {
+        std::vector<V3> rect = { { -3, -3, 0 }, { 3, -3, 0 }, { 3, 3, 0 }, { -3, 3, 0 } };
+        const float ox = float(int(rng() % 5) - 2), oy = float(int(rng() % 5) - 2);
+        const float leg = float(2 + rng() % 4);
+        const bool big = rng() % 3 == 0;   // all of the rectangle inside: phase 2
+        V3 tri[3] = { { ox, oy, 0 }, { ox + leg, oy, 0 }, { ox, oy + leg, 0 } };
+        if (big) for (V3& v : rect) { v.x /= 3.0f; v.y /= 3.0f; }
+        if (big) { tri[0] = { -12, -12, 0 }; tri[1] = { 0, 24, 0 }; tri[2] = { 12, -12, 0 }; }
+        const F4 plane0 = (rng() % 2) ? F4{ 0.6f, 0.0f, 0.8f, 0.0f } : F4{ 0.0f, 0.6f, 0.8f, -0.25f };
+        const F4 plane1 = (rng() % 2) ? F4{ 0.0f, 0.6f, 0.8f, 0.0f } : F4{ 0.8f, 0.0f, 0.6f, 0.5f };
+        const float minSep = -0.5f * float(rng() % 4);
+        emitG(rect, tri, plane0, plane1, V3{ 0, 0, 1 }, 1.0f, rng() % 3, minSep);
+    }
+    // Exact part, with the number of added contacts derived by hand.  Axis +z, plane0
+    // z = 0 and plane1 z = 0 facing down, so s1 = triangle z and s0 = -(convex z).
+    const size_t firstExact = in.size();
+    std::vector<uint32_t> expectAdded;
+    {
+        const F4 p0 = { 0, 0, 1, 0 }, p1 = { 0, 0, -1, 0 };
+        const V3 ax = { 0, 0, 1 };
+        const float below = std::nextafter(-0.25f, -1.0f);
+        const float nan = std::nanf("");
+        const V3 bigTri[3] = { { -12, -12, 0 }, { 0, 24, 0 }, { 12, -12, 0 } };
+        const std::vector<V3> flat = { { -3, -3, 0 }, { 3, -3, 0 }, { 3, 3, 0 }, { -3, 3, 0 } };
+
+        // phase 1: above the bound, exactly at it, an ulp below -> two stay
+        const V3 t1[3] = { { 0, 0, -0.125f }, { 0, 1, -0.25f }, { 1, 0, below } };
+        emitG(flat, t1, p0, p1, ax, 0.5f, 0, -0.25f); expectAdded.push_back(2);
+        // ... and a NaN separation stays
+        const V3 t1n[3] = { { 0, 0, nan }, { 0, 1, -0.25f }, { 1, 0, below } };
+        emitG(flat, t1n, p0, p1, ax, 0.5f, 0, -0.25f); expectAdded.push_back(2);
+
+        // phase 2: the same on the convex vertices
+        emitG({ { -1, -1, 0.125f }, { 1, -1, 0.25f }, { 1, 1, -below }, { -1, 1, 2.0f } },
+              bigTri, p0, p1, ax, 0.5f, 1, -0.25f); expectAdded.push_back(2);
+        // ... with a NaN vertex, which also voids the two edge planes meeting there, so
+        // that the triangle vertex (-12,-12) counts as inside and adds a phase-1 contact
+        emitG({ { -1, -1, nan }, { 1, -1, 0.25f }, { 1, 1, -below }, { -1, 1, 2.0f } },
+              bigTri, p0, p1, ax, 0.5f, 1, -0.25f); expectAdded.push_back(3);
+
+        // phase 3: the edge x = 1 rises from z = 1/8 (y = -1) to 5/8 (y = 1) and is
+        // crossed at y = -1/2 and y = 0: separations -1/4 and -3/8.  Two triangle
+        // vertices are inside the square and always add a contact at 0.
+        const std::vector<V3> ramp = { { 1, -1, 0.125f }, { 1, 1, 0.625f }, { -1, 1, 0.625f }, { -1, -1, 0.125f } };
+        const V3 t3[3] = { { 0, -0.5f, 0 }, { 0, 0.25f, 0 }, { 3, -0.5f, 0 } };
+        emitG(ramp, t3, p0, p1, ax, 0.5f, 0, -0.375f); expectAdded.push_back(4);
+        emitG(ramp, t3, p0, p1, ax, 0.5f, 0, std::nextafter(-0.375f, 0.0f)); expectAdded.push_back(3);
+        emitG(ramp, t3, p0, p1, ax, 0.5f, 0, -0.25f); expectAdded.push_back(3);
+        emitG(ramp, t3, p0, p1, ax, 0.5f, 0, std::nextafter(-0.25f, 0.0f)); expectAdded.push_back(2);
+        // a NaN crossing: a plane1 normal whose products overflow gives d.n1 = inf - inf
+        // at both crossings, while dnom0 stays -1
+        const V3 t3n[3] = { { 0, 0, 0 }, { 0, 1, 0 }, { 8, 8, 0 } };
+        emitG({ { 2, -4, 0 }, { 2, 4, 0 }, { -2, 4, 0 }, { -2, -4, 0 } }, t3n, p0,
+              F4{ 3.0e38f, -3.0e38f, -1, 0 }, ax, 0.5f, 0, -0.25f); expectAdded.push_back(4);
+    }
+
     const uint32_t N = (uint32_t)in.size();
     PxgSlangComputeDevice* dev = testDevice();
     std::vector<F4> cInit(N * NUM_TMP, { -777, -777, -777, -777 });
@@ -392,8 +474,7 @@ PXG_TEST(npConvexPolyClip_clip)
         {
             const F4 g = gC[p * NUM_TMP + i];
             const F4 e = r.out[i];
-            if (asU32(g.x) != asU32(e.x) || asU32(g.y) != asU32(e.y) ||
-                asU32(g.z) != asU32(e.z) || asU32(g.w) != asU32(e.w)) ++mm;
+            if (!sameF4(g, e)) ++mm;
         }
         const uint32_t added = r.count - in[p].cfg.y;
         if (added == 0) ++nEmptyc;
@@ -407,6 +488,15 @@ PXG_TEST(npConvexPolyClip_clip)
     PXG_CHECK_MSG(nP1c > 100 && nP3c > 20 && nEmptyc > 20,
                   "polyClip coverage thin (>=1:%zu >=4:%zu >=5:%zu empty:%zu overflow:%zu)",
                   nP1c, nP2c, nP3c, nEmptyc, nOverflow);
+
+    size_t badExpect = 0;
+    for (size_t i = 0; i < expectAdded.size(); ++i)
+        if (ref[firstExact + i].count - in[firstExact + i].cfg.y != expectAdded[i]) ++badExpect;
+    PXG_CHECK_MSG(badExpect == 0, "minSep: %zu cases miss the hand-derived contact count", badExpect);
+    PXG_CHECK_MSG(nVariantLost[0] > 10 && nVariantLost[1] > 10 && nVariantLost[2] > 10 &&
+                  nVariantLost[3] >= 3 && nVariantLost[4] >= 3,
+                  "minSep coverage thin (phase1:%zu phase2:%zu phase3:%zu equality:%zu NaN:%zu)",
+                  nVariantLost[0], nVariantLost[1], nVariantLost[2], nVariantLost[3], nVariantLost[4]);
 
     for (PxgBufferHandle h : { bP0, bT, bIn, bC, bCnt }) dev->destroyBuffer(h);
 }

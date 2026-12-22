@@ -32,8 +32,8 @@
 // the flattened new-* pools through the record's pointers.  The fixture
 // drives SIXTEEN updates over two blocks (warps-per-block = 8 is
 // load-bearing: the interesting warps 13..15 exist only in block 1's upper
-// half); thirteen are all-clean fillers whose ONLY observable write is
-// data.updateDirty = 0, and three exercise disjoint surfaces:
+// half); nine are all-clean fillers with NO observable write (updateDirty is
+// OR-ed with 0), and seven exercise disjoint surfaces:
 //
 //   * A (pool slot 3, warp 14): JOINTS | MIMIC_JOINT | SPATIAL_TENDON |
 //     SPATIAL_TENDON_ATTACHMENT | LINKS | POSITIONS | FORCES | TARGET_POS |
@@ -42,15 +42,28 @@
 //     cursor advances POSITIONS -> FORCES -> TARGET_POS with VELOCITIES
 //     skipped, so FORCES reads dofData[+5] and TARGET_POS dofData[+10];
 //     two spatial tendons with 3+2 attachments pin the running mod cursor;
-//     USER_FLAGS writes the pool byte pair; updateDirty must MASK OUT
-//     FORCES and IN_DIRTY_LIST.
+//     USER_FLAGS writes the pool byte pair, without eFIX_BASE: the root
+//     velocity stays; updateDirty must MASK OUT FORCES and IN_DIRTY_LIST.
 //   * B (pool slot 1, warp 15): ROOT_VELOCITIES | POSITIONS | VELOCITIES | TARGET_VEL |
-//     WAKECOUNTER | FIXED_TENDON | FIXED_TENDON_JOINT -- links are copied
-//     under ROOT_VELOCITIES but props/parents/children/body2World/
-//     body2Actor must STAY POISON (the eDIRTY_LINKS-only block); two fixed
-//     tendons with 2+1 tendon joints pin the coefficient cursor.
-//   * C (pool slot 18, warp 13): POSITIONS only -- with neither LINKS nor
-//     ROOT_VELOCITIES, the else-if pose refresh DOES fire (round 1).
+//     WAKECOUNTER | FIXED_TENDON | FIXED_TENDON_JOINT -- since 5.13
+//     ROOT_VELOCITIES copies nothing, so links/props/parents/children/
+//     body2Actor must STAY POISON and the else-if pose refresh fires for
+//     POSITIONS (until 5.12 ROOT_VELOCITIES copied the links and kept the
+//     refresh from running); two fixed tendons with 2+1 tendon joints pin
+//     the coefficient cursor.
+//   * C (pool slot 18, warp 13): POSITIONS only -- the else-if pose refresh
+//     fires (round 1).
+//   * D (warp 9): USER_FLAGS with eFIX_BASE, no LINKS -- clearRootVelocity
+//     (5.13) zeroes the root's motionVelocities entry and the xyz of the two
+//     velocities in the root link record IN PLACE; the .w halves and link 1 stay.
+//   * E (warp 10): LINKS | USER_FLAGS with eFIX_BASE -- the clear must win
+//     over the link copy, whose .w halves and other links must arrive.
+//   * F (warp 11): ROOT_VELOCITIES alone -- only updateDirty changes.
+//   * G (warp 12): LINKS, eFIX_BASE in userFlags but USER_FLAGS NOT dirty --
+//     no clear.
+//
+// updateDirty is OR-ed (5.13): every record starts with bits that must survive,
+// and D's also holds the two bits that are masked out of the upload's flags.
 //
 // Round 2 repeats the same table with directAPI = true:
 //   * the four tendon branches, the whole dof block and EXT_ACCEL are
@@ -61,6 +74,9 @@
 //     recompute -- a bitwise compare would recompute), links 2..5 differ
 //     and are recomputed; the expectation is the ENGINE's own PxTransform
 //     operator* / getInverse on the host, compared bit for bit;
+//   * the link records take everything from the staged ones EXCEPT the xyz of
+//     the two velocities, where the GPU's values stay (5.13); the .w halves
+//     come from the staged record.  D's and E's root is still cleared;
 //   * C degenerates to the lone updateDirty write (the else-if is
 //     !directAPI-guarded);
 //   * JOINTS, MIMIC_JOINT, WAKECOUNTER and USER_FLAGS still run.
@@ -110,6 +126,10 @@ static_assert(offsetof(PxgArticulationData, gpuDirtyFlag) == 8, "PXG_ARTI_DATA_g
 static_assert(offsetof(PxgArticulationData, updateDirty) == 12, "PXG_ARTI_DATA_UPDATE_DIRTY");
 static_assert(offsetof(PxgArticulationData, flags) == 26, "PXG_ARTI_DATA_FLAGS");
 static_assert(offsetof(PxgArticulationData, confiDirty) == 27, "PXG_ARTI_DATA_CONFI_DIRTY");
+static_assert(offsetof(PxgArticulation, motionVelocities) == 56, "PXG_ARTI_MOTION_VELOCITIES");
+static_assert(offsetof(PxgArticulationLink, initialAngVel) == 0, "PXG_ARTI_LINK_INITIAL_ANG_VEL");
+static_assert(offsetof(PxgArticulationLink, initialLinVel) == 16, "PXG_ARTI_LINK_INITIAL_LIN_VEL");
+static_assert(uint32_t(PxArticulationFlag::eFIX_BASE) == 1, "PXG_ARTI_FLAG_FIX_BASE");
 static_assert(sizeof(PxgArticulationData::flags) == 1, "flags byte");
 static_assert(sizeof(PxgArticulationData::confiDirty) == 1, "confiDirty byte");
 static_assert(uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_JOINTS) == 1, "DIRTY_JOINTS");
@@ -154,7 +174,9 @@ struct ArtiSpec
     uint32_t linkStart, dofStart, spatialStart, attachStart, fixedStart, tjointStart, mimicStart;
     uint32_t dirtyFlags;
     uint8_t userFlags;
+    uint32_t oldUpdateDirty;   // data.updateDirty before the launch
 
+    size_t oMotionVel;
     size_t oLinks, oWake, oProps, oParents, oChildren, oB2W, oB2A, oJoints, oJointData;
     size_t oSpatialTendons, oSpatialParams, oFixedTendons, oFixedParams;
     size_t oMimic;
@@ -166,8 +188,7 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
 {
     using namespace physx;
 
-    // SIXTEEN updates: the three interesting ones sit at warp indices 13..15,
-    // which only a correct warps-per-block of 8 reaches from block 1 (a port
+    // SIXTEEN updates: A, B and C sit at warp indices 13..15, which only a correct warps-per-block of 8 reaches from block 1 (a port
     // with 4 computes globalWarpIndex 4..11 there and never processes them)
     const uint32_t NB_UPD = 16;
     std::vector<ArtiSpec> specs(NB_UPD);
@@ -180,6 +201,22 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
         f.linkStart = i % 8u; f.dofStart = 0;   // flags 0: never read
         f.dirtyFlags = 0;
     }
+    const uint8_t FIX_BASE = uint8_t(PxArticulationFlag::eFIX_BASE);
+    auto respec = [&specs](uint32_t i, uint32_t nbLinks, uint32_t linkStart, uint32_t dirtyFlags,
+                           uint8_t userFlags) {
+        ArtiSpec& s = specs[i];
+        s.nbLinks = nbLinks; s.linkStart = linkStart;
+        s.dirtyFlags = dirtyFlags; s.userFlags = userFlags;
+    };
+    // D
+    respec(9, 2, 3, uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_USER_FLAGS), uint8_t(FIX_BASE | 0x2A));
+    // E
+    respec(10, 3, 2, uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_LINKS) |
+                     uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_USER_FLAGS), FIX_BASE);
+    // F
+    respec(11, 2, 4, uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_ROOT_VELOCITIES), 0);
+    // G
+    respec(12, 2, 5, uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_LINKS), FIX_BASE);
     ArtiSpec& C = specs[13];
     std::memset(&C, 0, sizeof(C));
     C.poolIndex = 18; C.nbLinks = 3; C.numDofs = 3;
@@ -211,11 +248,8 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
     B.nbFixed = 2;
     B.linkStart = 5; B.dofStart = 15;
     B.fixedStart = 1; B.tjointStart = 2;
-    // POSITIONS is deliberately SET on B while ROOT_VELOCITIES fires: the
-    // else-if pose refresh must NOT run (B's body2Worlds stay poison) -- a
-    // port that turns the else-if into a plain if copies them and dies here
-    // (on A the else-if source equals the eDIRTY_LINKS copy, so only B can
-    // see that mutant)
+    // POSITIONS is deliberately SET next to ROOT_VELOCITIES: the else-if pose
+    // refresh depends on eDIRTY_LINKS alone since 5.13, so it must run here
     B.dirtyFlags = uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_ROOT_VELOCITIES) |
                    uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS) |
                    uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_VELOCITIES) |
@@ -223,6 +257,14 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
                    uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_WAKECOUNTER) |
                    uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FIXED_TENDON) |
                    uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FIXED_TENDON_JOINT);
+
+    // Besides bit 8 (eDIRTY_WAKECOUNTER, which B uploads) these bits are in no upload,
+    // so an overwrite loses them.  eDIRTY_FORCES and eIN_DIRTY_LIST are clear so that
+    // a missing mask shows on A; D has them set before the launch and must keep them.
+    for (uint32_t i = 0; i < NB_UPD; ++i)
+        specs[i].oldUpdateDirty = 0x5D400100u;
+    specs[9].oldUpdateDirty |= uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FORCES) |
+                               uint32_t(Dy::ArticulationDirtyFlag::eIN_DIRTY_LIST);
 
     // A's spatial tendon attachment counts (running cursor over 2 tendons);
     // B's fixed tendon joint counts
@@ -233,6 +275,7 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
     Arena ar(256 * 1024);
     auto carve = [&ar](ArtiSpec& s) {
         const size_t guard = 64;
+        s.oMotionVel = ar.take(24u * s.nbLinks + guard);
         s.oLinks = ar.take(80u * s.nbLinks + guard);
         s.oWake = ar.take(4u * s.nbLinks + guard);
         s.oProps = ar.take(16u * s.nbLinks + guard);
@@ -306,6 +349,15 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
     // A's new body2Actors live at linkStart 1..6 of the pool
     for (uint32_t i = 0; i < A.nbLinks; ++i)
         pB2A[A.linkStart + i] = aNewB2A[i];
+    // E and G: well-formed old poses, the new body2Actors equal to the old ones
+    // (the reconciliation is A's subject)
+    for (uint32_t i : { 10u, 12u })
+        for (uint32_t l = 0; l < specs[i].nbLinks; ++l)
+        {
+            const PxTransform old = mkT(0.05f * float(i + l));
+            std::memcpy(&ar.host[specs[i].oB2W + 28u * l], &old, 28);
+            std::memcpy(&ar.host[specs[i].oB2A + 28u * l], &pB2A[specs[i].linkStart + l], 28);
+        }
 
     std::vector<uint8_t> pSpatialParams(16u * 6), pFixedParams(32u * 6);
     std::vector<uint8_t> pAttachMod(32u * 16), pTJointCoeff(16u * 16);
@@ -382,10 +434,11 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
         rec.data.numFixedTendons = PxU16(s.nbFixed);
         rec.data.numMimicJoints = PxU16(s.numMimic);
         rec.data.numPathToRoots = 1;
-        rec.data.updateDirty = 0xDDCCBBAAu;   // must be overwritten
+        rec.data.updateDirty = s.oldUpdateDirty;   // must be OR-ed
         rec.data.flags = 0x11;
         rec.data.confiDirty = false;
         rec.data.gpuDirtyFlag = 0x77665544u;  // must SURVIVE (the ORs are dead)
+        rec.motionVelocities = reinterpret_cast<Cm::UnAlignedSpatialVector*>(dAr + s.oMotionVel);
         rec.links = reinterpret_cast<PxgArticulationLink*>(dAr + s.oLinks);
         rec.linkWakeCounters = reinterpret_cast<PxReal*>(dAr + s.oWake);
         rec.linkProps = reinterpret_cast<PxgArticulationLinkProp*>(dAr + s.oProps);
@@ -542,40 +595,46 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
             }
         }
 
-        const bool linksOrRoot =
-            (f & (uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_LINKS) |
-                  uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_ROOT_VELOCITIES))) != 0;
-        if (linksOrRoot)
+        const size_t angVel = offsetof(PxgArticulationLink, initialAngVel);
+        const size_t linVel = offsetof(PxgArticulationLink, initialLinVel);
+        if (f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_LINKS))
         {
             copyIn(s.oLinks, pLinks.data() + 80u * s.linkStart, 80u * s.nbLinks);
-            if (f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_LINKS))
+            if (directAPI)
             {
-                copyIn(s.oProps, pProps.data() + 16u * s.linkStart, 16u * s.nbLinks);
-                copyIn(s.oParents, pParents.data() + 4u * s.linkStart, 4u * s.nbLinks);
-                copyIn(s.oChildren, pChildren.data() + 8u * s.linkStart, 8u * s.nbLinks);
-                if (directAPI)
+                // the GPU holds the current velocities: their xyz stay
+                for (uint32_t l = 0; l < s.nbLinks; ++l)
                 {
-                    // the reconciliation, replayed with the ENGINE's own math
-                    for (uint32_t l = 0; l < s.nbLinks; ++l)
+                    const size_t link = s.oLinks + 80u * l;
+                    copyIn(link + angVel, &ar.host[link + angVel], 12);
+                    copyIn(link + linVel, &ar.host[link + linVel], 12);
+                }
+            }
+            copyIn(s.oProps, pProps.data() + 16u * s.linkStart, 16u * s.nbLinks);
+            copyIn(s.oParents, pParents.data() + 4u * s.linkStart, 4u * s.nbLinks);
+            copyIn(s.oChildren, pChildren.data() + 8u * s.linkStart, 8u * s.nbLinks);
+            if (directAPI)
+            {
+                // the reconciliation, replayed with the ENGINE's own math
+                for (uint32_t l = 0; l < s.nbLinks; ++l)
+                {
+                    PxTransform oldB2A, newB2A, b2w;
+                    std::memcpy(&oldB2A, &ar.host[s.oB2A + 28u * l], 28);
+                    std::memcpy(&newB2A, &pB2A[s.linkStart + l], 28);
+                    std::memcpy(&b2w, &ar.host[s.oB2W + 28u * l], 28);
+                    if (!(oldB2A == newB2A))
                     {
-                        PxTransform oldB2A, newB2A, b2w;
-                        std::memcpy(&oldB2A, &ar.host[s.oB2A + 28u * l], 28);
-                        std::memcpy(&newB2A, &pB2A[s.linkStart + l], 28);
-                        std::memcpy(&b2w, &ar.host[s.oB2W + 28u * l], 28);
-                        if (!(oldB2A == newB2A))
-                        {
-                            const PxTransform actor2World = b2w * oldB2A.getInverse();
-                            const PxTransform out = actor2World * newB2A;
-                            copyIn(s.oB2W + 28u * l, &out, 28);
-                        }
+                        const PxTransform actor2World = b2w * oldB2A.getInverse();
+                        const PxTransform out = actor2World * newB2A;
+                        copyIn(s.oB2W + 28u * l, &out, 28);
                     }
                 }
-                else
-                {
-                    copyIn(s.oB2W, pB2W.data() + s.linkStart, 28u * s.nbLinks);
-                }
-                copyIn(s.oB2A, pB2A.data() + s.linkStart, 28u * s.nbLinks);
             }
+            else
+            {
+                copyIn(s.oB2W, pB2W.data() + s.linkStart, 28u * s.nbLinks);
+            }
+            copyIn(s.oB2A, pB2A.data() + s.linkStart, 28u * s.nbLinks);
         }
         else if ((f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS)) && !directAPI)
         {
@@ -608,11 +667,19 @@ static size_t runRound(PxgCudaShim& shim, bool directAPI)
         if ((f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_EXT_ACCEL)) && !directAPI)
             copyIn(s.oExtAccel, pExtAccel.data() + 24u * s.linkStart, 24u * s.nbLinks);
 
-        // the pool record: updateDirty always; the USER_FLAGS byte pair
+        // clearRootVelocity: after the link copy, with or without the direct API
+        if ((f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_USER_FLAGS)) && (s.userFlags & FIX_BASE))
+        {
+            std::memset(&wantAr[s.oMotionVel], 0, 24);
+            std::memset(&wantAr[s.oLinks + angVel], 0, 12);
+            std::memset(&wantAr[s.oLinks + linVel], 0, 12);
+        }
+
+        // the pool record: updateDirty OR-ed always; the USER_FLAGS byte pair
         uint8_t* rec = &wantPool[s.poolIndex * sizeof(PxgArticulation)];
-        const uint32_t updateDirty =
-            f & ~(uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FORCES) |
-                  uint32_t(Dy::ArticulationDirtyFlag::eIN_DIRTY_LIST));
+        const uint32_t updateDirty = s.oldUpdateDirty |
+            (f & ~(uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FORCES) |
+                   uint32_t(Dy::ArticulationDirtyFlag::eIN_DIRTY_LIST)));
         std::memcpy(rec + offsetof(PxgArticulationData, updateDirty), &updateDirty, 4);
         if (f & uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_USER_FLAGS))
         {

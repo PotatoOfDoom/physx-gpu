@@ -32,14 +32,16 @@
 // bitfield algebra over desc-level pools (no articulation blocks at all),
 // mirrored here word for word.
 //
-// TWO ROUNDS, chosen RACE-FREE around the engine's own aliasing (the
-// seventh upstream-bug candidate, see the module header): the zero loop
-// indexes mPathToRootsPerPartition at w*wordSize but the per-partition
-// write at w + p*B*wordSize, which overlaps adjacent warps at wordSize >= 2.
+// The path slots: warp w owns the wordSize entries from (w + p*B)*wordSize in
+// partition p (B = the batch count), and the zero loop clears its partition-0
+// ones.  Up to 5.6.1 the write went to w + p*B*wordSize, which let adjacent
+// warps share an entry at wordSize >= 2.
 //   * round A: 40 articulations (TWO warps), maxLinks 7 -> wordSize 1 --
-//     the multi-warp addressing, no overlap possible;
+//     the multi-warp addressing;
 //   * round B: 20 articulations (ONE warp), maxLinks 70 -> wordSize 2 --
-//     the word loops carry real work, no second warp to race with.
+//     the word loops carry real work;
+//   * round C: 40 articulations, maxLinks 70 -- both at once, the only shape
+//     in which the two slot formulas differ.
 //
 // The fixture seeds: link path bitfields with mixed zero/non-zero words
 // (the highest-word-first scan must skip zero words), slab dirty masks with
@@ -161,8 +163,8 @@ static void cdSeed(CdArena& A, uint32_t nbArti, uint32_t maxLinks, uint32_t nbSl
             }
 
     // slot pool: big enough for the LAST partition's base + wordSize
-    const size_t maxSlot = size_t(A.nbWarps - 1)
-                         + size_t(nbPartitions - 1) * A.batch * A.wordSize + A.wordSize;
+    const size_t maxSlot = (size_t(A.nbWarps - 1) + size_t(nbPartitions - 1) * A.batch)
+                         * A.wordSize + A.wordSize;
     A.paths.assign((maxSlot + 2) * 32, 0xABABABABABABABABuLL);
     A.tmpPath.assign(size_t(A.nbWarps) * A.wordSize * 32, 0xABABABABABABABABuLL);
     A.tmpShared.assign(size_t(A.nbWarps) * A.wordSize * 32, 0xABABABABABABABABuLL);
@@ -259,7 +261,7 @@ static void cdMirror(CdArena& W)
             const uint32_t nextPartition = p + 1;
             if (nextPartition < W.nbPartitions)
             {
-                const size_t base = size_t(w) + size_t(nextPartition) * W.batch * WS;
+                const size_t base = (size_t(w) + size_t(nextPartition) * W.batch) * WS;
                 for (uint32_t j = 0; j < WS; ++j)
                     W.paths[(base + j) * 32 + lane] = tmpPath[j * 32 + lane];
             }
@@ -404,5 +406,7 @@ PXG_TEST(artiComputeDeps)
     bad += cdRun(shim, 40u, 7u, 3u, 4u, 19u);
     // round B: one warp, maxLinks 70 -> wordSize 2 -- the word loops
     bad += cdRun(shim, 20u, 70u, 2u, 3u, 23u);
+    // round C: two warps AND wordSize 2 -- each warp's own path slots
+    bad += cdRun(shim, 40u, 70u, 2u, 3u, 29u);
     PXG_CHECK_MSG(bad == 0, "%zu mismatches", bad);
 }

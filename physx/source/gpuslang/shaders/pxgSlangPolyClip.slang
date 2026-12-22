@@ -147,10 +147,11 @@ public float4 pcContact(uint index)
 // same popcount, so it stays warp-uniform — which is what lets the caller use it
 // as the running base of the exclusive scan.
 // --------------------------------------------------------------------------
-void pcAddContacts(uint lane, uint flags, float3 pos, float sep, float maxSep, inout uint nbContacts)
+void pcAddContacts(uint lane, uint flags, float3 pos, float sep, float minSep, float maxSep, inout uint nbContacts)
 {
     // Inverting the test covers us for NaNs (the CUDA comment at :920).
-    flags &= pcBallot(lane, !(sep > maxSep));
+    // 5.13: contacts with a separation below minSep are not added either.
+    flags &= pcBallot(lane, !(sep > maxSep) && !(sep < minSep));
 
     const uint index = pcScanExclusive(flags, lane) + nbContacts;
 
@@ -167,12 +168,31 @@ void pcAddContacts(uint lane, uint flags, float3 pos, float sep, float maxSep, i
     nbContacts += countbits(pcBallot(lane, add));
 }
 
+// convexTriangleContactGen's lower bound for the separation of a contact (5.13).  A
+// contact pairs a point of the convex with a point of the triangle, so its separation
+// along the SAT axis cannot be smaller than the separation of the two shapes along that
+// axis.  Projecting along an axis almost parallel to the triangle or to the convex face
+// can produce contacts far below it, which polyClip discards.  The margin covers rounding
+// errors, which grow with the distance of the triangle vertices from the convex origin.
+public float pcMinSeparation(float separation, float contactDist, float3 t0, float3 t1, float3 t2)
+{
+    const float d0 = dot(t0, t0);
+    const float d1 = dot(t1, t1);
+    const float d2 = dot(t2, t2);
+    // PxMax(a, b) = a > b ? a : b
+    const float d01 = (d0 > d1) ? d0 : d1;
+    const float maxVertexDistSq = (d01 > d2) ? d01 : d2;
+    const float maxVertexDist = sqrt(maxVertexDistSq);
+    return separation - 0.1f * contactDist
+         - 1e-5f * ((1.0f > maxVertexDist) ? 1.0f : maxVertexDist);
+}
+
 // --------------------------------------------------------------------------
 // polyClip (convexTriangle.cuh:941).  plane0/poly0 is the convex face, plane1/
 // poly1 the triangle; planes are (n.xyz, d) with distance(p) = dot(p,n) + d.
 // --------------------------------------------------------------------------
 public uint pcPolyClip(uint lane, float4 plane0, float3 v0, uint nbVerts0,
-                       float4 plane1, float3 v1, float3 axis, float maxSep,
+                       float4 plane1, float3 v1, float3 axis, float minSep, float maxSep,
                        uint triEdgeMask, uint initContacts)
 {
     const uint tI = lane;
@@ -218,7 +238,7 @@ public uint pcPolyClip(uint lane, float4 plane0, float3 v0, uint nbVerts0,
     // b = AND over the warp of ~out1: the triangle points inside EVERY poly0 plane.
     const uint b = pcReduceAnd(tI, ~out1);
 
-    pcAddContacts(tI, b & 7u, v1 - s1 * axis, s1, maxSep, nbContacts);
+    pcAddContacts(tI, b & 7u, v1 - s1 * axis, s1, minSep, maxSep, nbContacts);
 
     if (pcReduceOr(tI, out1) == 0u)   // all poly1 points inside poly0, so done
         return nbContacts;
@@ -250,7 +270,7 @@ public uint pcPolyClip(uint lane, float4 plane0, float3 v0, uint nbVerts0,
     in0 &= (1u << 3) - 1u;
     out0 &= (1u << 3) - 1u;
 
-    pcAddContacts(tI, pcBallot(tI, out0 == 0u) & ((1u << nbVerts0) - 1u), v0, s0, maxSep, nbContacts);
+    pcAddContacts(tI, pcBallot(tI, out0 == 0u) & ((1u << nbVerts0) - 1u), v0, s0, minSep, maxSep, nbContacts);
 
     if (pcReduceOr(tI, out0) == 0u)   // all poly0 points inside poly1, so done
         return nbContacts;
@@ -309,7 +329,7 @@ public uint pcPolyClip(uint lane, float4 plane0, float3 v0, uint nbVerts0,
             sep = ((denom == 0.0f) || ((mMagnSqr / e1MagnSqr) < 1.0e-12f)) ? PC_MAX_F32 : sepTmp;
         }
 
-        pcAddContacts(tI, pcBallot(tI, (c & (a & (0u - a))) != 0u), p, sep, maxSep, nbContacts);
+        pcAddContacts(tI, pcBallot(tI, (c & (a & (0u - a))) != 0u), p, sep, minSep, maxSep, nbContacts);
     }
 
     return nbContacts;

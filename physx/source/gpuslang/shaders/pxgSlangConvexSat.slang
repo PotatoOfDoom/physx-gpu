@@ -429,12 +429,24 @@ public bool csSatEdgeCrossDirection2(uint lane, uint64_t vbeBase, uint64_t fbeBa
                         }
                         else
                         {
-                            if (_separation < tempOverlap0)
+                            // 5.13: the axis is an edge-edge axis only if the triangle edge is the
+                            // triangle feature closest to the convex along it, i.e. the third
+                            // vertex must not be closer to the convex than the edge.  Otherwise
+                            // the contact normal could point across an inactive edge.
+                            const uint vThird = (vStartIndex + 2u) % 3u;
+                            const float3 tT = (vThird == 0u) ? t0 : ((vThird == 1u) ? t1 : t2);
+                            const float3 toThirdVertex = tT - tS;
+                            const float thirdVertexProj = dot(shapeSpaceV, toThirdVertex);
+                            const float tolerance = 1e-4f * sqrt(dot(toThirdVertex, toThirdVertex));
+
+                            // the convex is on the negative side of the axis
+                            if (thirdVertexProj >= -tolerance && _separation < tempOverlap0)
                             {
                                 _separation = tempOverlap0;
                                 _faceNormal = shapeSpaceV;
                             }
-                            if (_separation < tempOverlap1)
+                            // the convex is on the positive side of the axis
+                            if (thirdVertexProj <= tolerance && _separation < tempOverlap1)
                             {
                                 _separation = tempOverlap1;
                                 _faceNormal = -shapeSpaceV;

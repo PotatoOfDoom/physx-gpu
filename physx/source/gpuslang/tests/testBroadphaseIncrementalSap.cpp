@@ -34,6 +34,15 @@
 // (atomic-compacted) order, so the pair sets and counts (read back from the
 // desc's inline sharedFoundPairIndex/sharedLostPairIndex) are compared
 // order-independently against a transcription of the exact kernel logic.
+//
+// 5.13 stores the comparison prefix sums in two levels (a PxU64 base per 32
+// projections, a PxU32 offset within that warp) and searches them in two steps,
+// and the engine sizes gridDim.x to the GPU instead of always launching 256.
+// Cases: the default grid; a small grid, so that the grid-stride loop repeats;
+// and warp bases beyond 32 bits.
+//
+// NOT covered: a workId >= 2^32.  The kernel visits every id below the total, so
+// that needs 2^32 real work items, which a software device cannot run in a test.
 
 #include "pxgTestFramework.h"
 #include "PxgCudaShim.h"
@@ -99,7 +108,39 @@ bool iaFiltering(uint32_t g, uint32_t og, uint32_t e, uint32_t oe)
     return (g != og) && ((e == oe) || (e == INVALID) || (oe == INVALID));
 }
 
-PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
+const uint32_t WARP = 32;
+
+// largest index with data[index] <= value, 0 if there is none (utils.cuh binarySearch)
+template <typename T>
+uint32_t refBinarySearch(const T* data, uint32_t n, T value)
+{
+    uint32_t left = 0, right = n;
+    while (left < right)
+    {
+        const uint32_t pos = (left + right) / 2;
+        if (data[pos] <= value) left = pos + 1;
+        else right = pos;
+    }
+    return left ? left - 1 : 0;
+}
+
+// broadphase.cu findIncrementalProjection
+uint32_t refFindProjection(const std::vector<uint64_t>& warpComparisons, const std::vector<uint32_t>& comparisons,
+                           uint32_t nbProjections, uint64_t workId, uint32_t& offset)
+{
+    const uint32_t nbWarps = (nbProjections + WARP - 1) / WARP;
+    const uint32_t warpId = refBinarySearch(warpComparisons.data(), nbWarps, workId);
+    const uint32_t workIdInWarp = uint32_t(workId - warpComparisons[warpId]);
+    const uint32_t firstProjection = warpId * WARP;
+    const uint32_t index = firstProjection + refBinarySearch(comparisons.data() + firstProjection,
+                                                             std::min(nbProjections - firstProjection, WARP), workIdInWarp);
+    offset = workIdInWarp - comparisons[index];
+    return index;
+}
+
+// activeWarps != 0: only the first activeWarps warps own work (the total ends
+// there) and every later warp's base lies beyond 2^32, with a small low word.
+void runIncrementalSap(uint32_t gridDimX, uint32_t activeWarps)
 {
     using namespace physx;
     using physx::gpuslang::PxgCudaShim;
@@ -177,8 +218,10 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
         hist[1][ax] = buildHist(boxHandles1[ax]);
     }
 
+    const uint32_t nbWarps = (nbProj + WARP - 1) / WARP; // 38, the last one partial
     std::vector<std::vector<uint32_t>> ranks(3), incComp(3);
-    std::vector<uint32_t> total(3, 0);
+    std::vector<std::vector<uint64_t>> warpComp(3);
+    std::vector<uint64_t> total(3, 0);
     for (uint32_t ax = 0; ax < 3; ++ax)
     {
         ranks[ax].resize(nbProj);
@@ -190,7 +233,8 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
             r = std::max<int64_t>(0, std::min<int64_t>(int64_t(nbProj) - 1, r));
             ranks[ax][i] = uint32_t(r);
         }
-        uint32_t acc = 0;
+        warpComp[ax].resize(nbWarps);
+        uint64_t acc = 0;
         for (uint32_t i = 0; i < nbProj; ++i)
         {
             const uint32_t rank = ranks[ax][i];
@@ -202,12 +246,22 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
             const uint32_t frame = isDownPass ? 1u : 0u;
             const std::vector<uint32_t>& accum = isStartHandle ? hist[frame][ax].endHist : hist[frame][ax].startHist;
             const uint32_t c = accum[end] - accum[start];
-            incComp[ax][i] = acc;
+            if (i % WARP == 0) warpComp[ax][i / WARP] = acc;
+            incComp[ax][i] = uint32_t(acc - warpComp[ax][i / WARP]);
             acc += c;
         }
         total[ax] = acc;
+        if (activeWarps != 0)
+        {
+            // Ascending bases past the total: no work item reaches them.  Cut to 32 bits
+            // they read 0, 1, 2, ..., and the search would send work items there.
+            total[ax] = warpComp[ax][activeWarps];
+            for (uint32_t w = activeWarps; w < nbWarps; ++w)
+                warpComp[ax][w] = (uint64_t(w - activeWarps + 1) << 32) | (w - activeWarps);
+        }
     }
-    std::printf("    [sap] totals per axis: %u %u %u\n", total[0], total[1], total[2]);
+    std::printf("    [sap] totals per axis: %llu %llu %llu\n", (unsigned long long)total[0], (unsigned long long)total[1],
+                (unsigned long long)total[2]);
 
     // ---- device: fill a real PxgBroadPhaseDesc ----
     PxgSlangComputeDevice* dev = testDevice();
@@ -217,11 +271,12 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
     std::vector<uint32_t> foundInit(maxPairs * 2, 0xcdcdcdcdu), lostInit(maxPairs * 2, 0xcdcdcdcdu);
 
     BpDescRig rig(&shim);
-    PxgDevicePtr dInc[3], dRanks[3], dBox[3];
+    PxgDevicePtr dInc[3], dWarp[3], dRanks[3], dBox[3];
     PxgDevicePtr dSH[2][3], dEH[2][3], dSHand[2][3], dEHand[2][3];
     for (uint32_t ax = 0; ax < 3; ++ax)
     {
         dInc[ax] = rig.alloc(incComp[ax].data(), nbProj * 4);
+        dWarp[ax] = rig.alloc(warpComp[ax].data(), nbWarps * 8);
         dRanks[ax] = rig.alloc(ranks[ax].data(), nbProj * 4);
         dBox[ax] = rig.alloc(boxHandles0[ax].data(), nbProj * 4);
         for (uint32_t fr = 0; fr < 2; ++fr)
@@ -246,6 +301,7 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
     {
         rig.desc.totalIncrementalComparisons[ax] = total[ax]; // inline desc input
         rig.desc.incrementalComparisons[ax] = reinterpret_cast<PxU32*>(dInc[ax]);
+        rig.desc.incrementalWarpComparisons[ax] = reinterpret_cast<PxU64*>(dWarp[ax]);
         rig.desc.boxProjectionRanks[ax] = reinterpret_cast<PxU32*>(dRanks[ax]);
         rig.desc.boxHandles[0][ax] = reinterpret_cast<PxU32*>(dBox[ax]);
         for (uint32_t fr = 0; fr < 2; ++fr)
@@ -266,8 +322,8 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
     const PxgDevicePtr dDesc = rig.upload();
 
     struct { uint64_t bpDesc; } prm = { dDesc };
-    // engine grid: BP_INCREMENTAL_SAP = 256 blocks x (gridY = 3 axes) x 256 threads
-    PXG_CHECK_MSG(shim.launchKernel(0, 256, 3, 1, &prm, sizeof(prm)) == PxgResult::Success, "launch performIncrementalSAP");
+    // engine grid: mIncrementalSapGridDimX blocks (256 by default) x (gridY = 3 axes) x 256 threads
+    PXG_CHECK_MSG(shim.launchKernel(0, gridDimX, 3, 1, &prm, sizeof(prm)) == PxgResult::Success, "launch performIncrementalSAP");
     shim.streamSynchronize();
 
     uint32_t gFound = 0, gLost = 0;
@@ -278,28 +334,18 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
     if (!gLostPairs.empty()) shim.memcpyDtoH(gLostPairs.data(), dLost, gLostPairs.size() * 4);
 
     // ---- CPU transcription of the exact kernel logic ----
-    auto binarySearch = [](const std::vector<uint32_t>& data, uint32_t n, uint32_t value) -> uint32_t {
-        uint32_t left = 0, right = n;
-        while (left < right)
-        {
-            uint32_t pos = (left + right) / 2;
-            if (data[pos] <= value) left = pos + 1;
-            else right = pos;
-        }
-        return left ? left - 1 : 0;
-    };
     std::vector<uint64_t> refFound, refLost;
     for (uint32_t ax = 0; ax < 3; ++ax)
     {
-        for (uint32_t workId = 0; workId < total[ax]; ++workId)
+        for (uint64_t workId = 0; workId < total[ax]; ++workId)
         {
-            const uint32_t index = binarySearch(incComp[ax], nbProj, workId);
+            uint32_t offset;
+            const uint32_t index = refFindProjection(warpComp[ax], incComp[ax], nbProj, workId, offset);
             const uint32_t sh = boxHandles0[ax][index];
             const uint32_t isStartHandle = isStart(sh) ? 1u : 0u;
             const uint32_t handle = getHandle(sh);
             const uint32_t groupId = groups[handle];
             const uint32_t envId = useEnvIds ? envs[handle] : INVALID;
-            const uint32_t offset = workId - incComp[ax][index];
             const uint32_t prevIndex = ranks[ax][index];
             const uint32_t downPass = prevIndex > index ? 1u : 0u;
             const uint32_t startIndex = downPass ? index : (prevIndex + 1);
@@ -348,7 +394,7 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
 
     for (uint32_t ax = 0; ax < 3; ++ax)
     {
-        for (PxgDevicePtr p : { dInc[ax], dRanks[ax], dBox[ax] }) shim.memFree(p);
+        for (PxgDevicePtr p : { dInc[ax], dWarp[ax], dRanks[ax], dBox[ax] }) shim.memFree(p);
         for (uint32_t fr = 0; fr < 2; ++fr)
         {
             shim.memFree(dSH[fr][ax]); shim.memFree(dEH[fr][ax]);
@@ -356,6 +402,22 @@ PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
         }
     }
     for (PxgDevicePtr p : { dNew, dOld, dGroups, dEnvs, dFound, dLost, dDesc }) shim.memFree(p);
+}
+
+PXG_TEST(broadphaseIncrementalSap_foundLostPairs)
+{
+    runIncrementalSap(256, 0);
+}
+
+// The totals need about 140 logical blocks, so 48 groups per axis take several strides
+PXG_TEST(broadphaseIncrementalSap_smallGrid)
+{
+    runIncrementalSap(48, 0);
+}
+
+PXG_TEST(broadphaseIncrementalSap_warpBasesOver32Bits)
+{
+    runIncrementalSap(256, 10);
 }
 
 } // namespace

@@ -14,8 +14,8 @@ struct PxgSlangKernelRow
     const char* entry;      // Slang entry point, or nullptr if unmapped
 };
 
-static const unsigned PXG_SLANG_KERNEL_COUNT = 487;
-static const unsigned PXG_SLANG_KERNEL_MAPPED = 414;
+static const unsigned PXG_SLANG_KERNEL_COUNT = 488;
+static const unsigned PXG_SLANG_KERNEL_MAPPED = 415;
 
 // Indexed by PxgKernelIds::<ENUM> (enum order matches this array order).
 static const PxgSlangKernelRow gPxgSlangKernelManifest[] = {
@@ -25,6 +25,7 @@ static const PxgSlangKernelRow gPxgSlangKernelManifest[] = {
     { "updateBodiesLaunch", "bodyUpdate.spv", "updateBodiesLaunch" },  // UPDATE_BODIES
     { "updateBodiesLaunchDirectAPI", "directApiBda.spv", "updateBodiesLaunchDirectAPI" },  // UPDATE_BODIES_DIRECT_API (P9.79 BDA re-point)
     { "newArticulationsLaunch", "newArticulationsBda.spv", "newArticulationsLaunch" },  // NEW_ARTICULATIONS (P8.65 BDA)
+    { "markArticulationSlotsEmptyLaunch", "markArticulationSlotsEmptyBda.spv", "markArticulationSlotsEmptyLaunch" },  // MARK_ARTICULATION_SLOTS_EMPTY (5.13)
     { "updateArticulationsLaunch", "updateArticulationsBda.spv", "updateArticulationsLaunch" },  // UPDATE_ARTICULATIONS (P8.124 BDA)
     { "updateJointsLaunch", "bodyUpdate.spv", "updateJointsLaunch" },  // UPDATE_JOINTS (P5 Step 5 BDA port)
     { "updateTransformCacheAndBoundArrayLaunch", "updateBounds.spv", "updateTransformCacheAndBoundArrayLaunch" },  // UPDATE_TRANSFORMCACHE_AND_BOUNDARRAY

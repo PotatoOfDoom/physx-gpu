@@ -761,9 +761,11 @@ void computeArtiCentrifugalForces(uint3 groupThreadId : SV_GroupThreadID,
             const float4 q = float4(bw[0], bw[1], bw[2], bw[3]);
             for (uint dof = 0u; dof < nbDof; ++dof)
             {
+                // 5.13: the limits are stored per AXIS; dofIds maps the dof to its axis
+                const uint64_t jc = joints + uint64_t(link) * PXG_ARTI_JOINT_CORE_SIZE;
+                const uint dofId = artiU8Field(jc, PXG_AR_JOINT_dofIds + dof);
                 const float maxJointVelocity = asfloat(artiU32Field(
-                    joints + uint64_t(link) * PXG_ARTI_JOINT_CORE_SIZE,
-                    PXG_AR_JOINT_maxJointVelocity + dof * 4u));
+                    jc, PXG_AR_JOINT_maxJointVelocity + dofId * 4u));
                 const float jointVelocity = (Ptr<float>(jointVel))[jo + dof];
                 // trap 2: an upper clamp ONLY
                 const float jVel =

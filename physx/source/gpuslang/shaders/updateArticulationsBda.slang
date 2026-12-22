@@ -65,14 +65,16 @@
 //    :884-885 pair shows the intended spelling); as written they are dead.
 //
 // TRAPS (each a sweep mutant unless marked):
-//  1. links are copied under eDIRTY_LINKS **OR** eDIRTY_ROOT_VELOCITIES;
-//     props/parents/children/body2Actors only under eDIRTY_LINKS.
+//  1. links/props/parents/children/body2Actors are copied under eDIRTY_LINKS only.
+//     (Until 5.12 eDIRTY_ROOT_VELOCITIES also copied the links.)  With directAPI
+//     the GPU's link velocities are the current ones and the staged ones can be
+//     stale: only their xyz stay, the .w halves (penBiasClamp, invMass) are copied.
 //  2. body2Worlds is three-way: under eDIRTY_LINKS with directAPI it is the
 //     per-link RECONCILIATION (actor2World = body2World * oldBody2Actor^-1,
 //     then * newBody2Actor, only where oldBody2Actor != newBody2Actor by
 //     EXACT float compare); with !directAPI a plain copy; and the else-if
-//     eDIRTY_POSITIONS && !directAPI refresh runs ONLY when neither
-//     eDIRTY_LINKS nor eDIRTY_ROOT_VELOCITIES fired.
+//     eDIRTY_POSITIONS && !directAPI refresh runs ONLY when eDIRTY_LINKS did
+//     not fire.
 //  3. The dof cursor starts at update.dofDataStartIndex and advances ONLY on
 //     the dirty branches, in the fixed order positions -> velocities ->
 //     forces -> targetPos -> targetVel.  NO zero-fill else branches (the
@@ -85,9 +87,14 @@
 //     data.confiDirty (u8 @27) = 1.  In the CUDA all 32 lanes store the same
 //     value (a benign same-value race); the port guards with lane 0, which is
 //     observably identical and avoids a non-atomic byte RMW race.
-//  6. updateDirty (u32 @12 of the pool record) = flags &
-//     ~(eDIRTY_FORCES | eIN_DIRTY_LIST), written for EVERY processed update
-//     (lane 0, same argument as trap 5).
+//     With eFIX_BASE in userFlags the root velocity is cleared as well (5.13): a
+//     fixed base does not move, but the GPU can hold a velocity from before the
+//     flag was set.  The CUDA orders that after the link copy with __syncwarp();
+//     here the copy writes the zeros itself, because a barrier would be divergent.
+//  6. updateDirty (u32 @12 of the pool record) |= flags &
+//     ~(eDIRTY_FORCES | eIN_DIRTY_LIST), for EVERY processed update, lane 0.  An
+//     OR since 5.13: the solver clears the flags after reading them and does not
+//     run for sleeping articulations, so every upload until then must survive.
 //  7. The attachment / tendon-joint mod scatters walk the articulation's OWN
 //     tendon records (spatialTendons[i] / fixedTendons[i]) for mModElements
 //     and mNbElements, with a RUNNING source cursor `index` that accumulates
@@ -253,14 +260,29 @@ void updateArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         }
     }
 
-    // trap 1: links under LINKS OR ROOT_VELOCITIES; the rest under LINKS only
-    if ((flags & (PXG_ARTI_DIRTY_LINKS | PXG_ARTI_DIRTY_ROOT_VELOCITIES)) != 0u)
-    {
-        uaCopy(artiPtrField(arti, PXG_ARTI_LINKS),
-               scDesc.mNewLinks + uint64_t(linkStartIndex) * PXG_ARTI_LINK_SIZE,
-               PXG_ARTI_LINK_SIZE * nbLinks, lane);
+    // trap 5: a base that is (again) fixed has no root velocity
+    const bool clearRoot =
+        (flags & PXG_ARTI_DIRTY_USER_FLAGS) != 0u &&
+        (artiU8Field(updateAddr, PXG_SIM_UPDATE_USER_FLAGS) & PXG_ARTI_FLAG_FIX_BASE) != 0u;
 
-        if ((flags & PXG_ARTI_DIRTY_LINKS) != 0u)
+    // trap 1
+    if ((flags & PXG_ARTI_DIRTY_LINKS) != 0u)
+    {
+        {
+            Ptr<uint> d = Ptr<uint>(artiPtrField(arti, PXG_ARTI_LINKS));
+            Ptr<uint> sl = Ptr<uint>(scDesc.mNewLinks + uint64_t(linkStartIndex) * PXG_ARTI_LINK_SIZE);
+            const uint n = (PXG_ARTI_LINK_SIZE * nbLinks) >> 2;
+            for (uint i = lane; i < n; i += UA_WARP_SIZE)
+            {
+                const uint value = sl[i];
+                const bool isVelocity = artiIsLinkVelocityWord(i);
+                if (isVelocity && clearRoot && i < (PXG_ARTI_LINK_SIZE >> 2))
+                    d[i] = 0u;
+                else if (!(isVelocity && directAPI))   // the GPU velocities stay
+                    d[i] = value;
+            }
+        }
+
         {
             uaCopy(artiPtrField(arti, PXG_ARTI_LINK_PROPS),
                    scDesc.mNewLinkProps + uint64_t(linkStartIndex) * PXG_ARTI_LINK_PROP_SIZE,
@@ -335,8 +357,7 @@ void updateArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
             }
         }
     }
-    // trap 2 tail: the POSITIONS pose refresh runs only when neither LINKS
-    // nor ROOT_VELOCITIES fired (the else-if in the CUDA, :814)
+    // trap 2 tail: the POSITIONS pose refresh runs only when LINKS did not fire
     else if ((flags & PXG_ARTI_DIRTY_POSITIONS) != 0u && !directAPI)
     {
         uaCopy(artiPtrField(arti, PXG_ARTI_LINK_BODY2WORLDS),
@@ -398,6 +419,9 @@ void updateArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
     {
         artiStoreU8Field(arti, PXG_ARTI_DATA_FLAGS, artiU8Field(updateAddr, PXG_SIM_UPDATE_USER_FLAGS));
         artiStoreU8Field(arti, PXG_ARTI_DATA_CONFI_DIRTY, 1u);
+        // the link copy above, if it ran, wrote zeros to the same words
+        if (clearRoot)
+            artiClearRootVelocity(arti);
     }
 
     if (!directAPI)
@@ -413,6 +437,6 @@ void updateArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
 
     // trap 6: updateDirty for EVERY processed update (lane 0)
     if (lane == 0u)
-        (Ptr<uint>(arti + PXG_ARTI_DATA_UPDATE_DIRTY))[0] =
+        (Ptr<uint>(arti + PXG_ARTI_DATA_UPDATE_DIRTY))[0] |=
             flags & ~(PXG_ARTI_DIRTY_FORCES | PXG_ARTI_IN_DIRTY_LIST);
 }

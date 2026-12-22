@@ -47,11 +47,16 @@
 // current": its relative quat and motion matrix must stay untouched while its
 // joint offset and cfm are still written.
 //
-// Four dispatches cover the guard matrix -- (confiDirty, dataDirty) over
-// {1,1},{1,0},{0,1},{0,0} -- with the record re-uploaded each time, and the
-// fixed-base flag toggled so both sides of the root's `? 0 :` run.  The (0,0)
-// case must write NOTHING: it is the early-out, and the poisoned destinations
-// prove it.
+// Seven dispatches cover the guard matrix -- (confiDirty, updateDirty) -- with the
+// record re-uploaded each time, and the fixed-base flag toggled so both sides of
+// the root's `? 0 :` run.  The clean case must write NOTHING: it is the
+// early-out, and the poisoned destinations prove it.
+//
+// 5.13: cfmScale is recomputed on `confiDirty || (updateDirty & eDIRTY_LINKS)`,
+// where 5.12 tested confiDirty alone.  Two sub-cases carry eDIRTY_LINKS without
+// confiDirty (the scales must be fresh, and cfms must be built from the FRESH
+// ones), and one carries every updateDirty bit EXCEPT eDIRTY_LINKS (the scales
+// must stay at poison).
 
 #include "pxgTestFramework.h"
 #include "PxgCudaShim.h"
@@ -60,6 +65,7 @@
 #include "PxgArticulation.h"
 #include "PxgArticulationLink.h"
 #include "DyArticulationJointCore.h"
+#include "DyFeatherstoneArticulation.h"
 
 #include <cstring>
 #include <vector>
@@ -193,16 +199,24 @@ PXG_TEST(artiJcalcPhaseA)
     };
     auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
 
-    struct Sub { const char* name; bool confiDirty; bool dataDirty; bool fixBase; };
+    const PxU32 JOINTS = PxU32(Dy::ArticulationDirtyFlag::eDIRTY_JOINTS);
+    const PxU32 LINKS = PxU32(Dy::ArticulationDirtyFlag::eDIRTY_LINKS);
+    struct Sub { const char* name; bool confiDirty; PxU32 updateDirty; bool fixBase; };
     const Sub subs[] = {
-        { "confi+data, free base", true,  true,  false },
-        { "confi only, fixed base", true,  false, true  },
-        { "data only, free base",   false, true,  false },
-        { "neither (early out)",    false, false, false },
+        { "confi+data, free base",       true,  JOINTS,         false },
+        { "confi only, fixed base",      true,  0u,             true  },
+        { "data only, free base",        false, JOINTS,         false },
+        { "links dirty, free base",      false, LINKS,          false },
+        { "links+joints, fixed base",    false, LINKS | JOINTS, true  },
+        { "all bits but links",          false, ~LINKS,         false },
+        { "neither (early out)",         false, 0u,             false },
     };
 
     for (const Sub& sub : subs)
     {
+        const bool dataDirty = sub.updateDirty != 0u;
+        const bool cfmScaleDirty = sub.confiDirty || (sub.updateDirty & LINKS) != 0u;
+
         // ---- fresh poisoned destinations and a fresh joint array every run ----
         std::vector<uint8_t> poisonMM(MM_BYTES + GUARD, 0xAB);
         std::vector<uint8_t> poisonRQ(NB_LINKS * sizeof(PxQuat) + GUARD, 0xAB);
@@ -216,7 +230,7 @@ PXG_TEST(artiJcalcPhaseA)
 
         rec.data.flags = PxU8(sub.fixBase ? PxArticulationFlag::eFIX_BASE : 0);
         rec.data.confiDirty = sub.confiDirty;
-        rec.data.updateDirty = sub.dataDirty ? 1u : 0u;
+        rec.data.updateDirty = sub.updateDirty;
         shim.memcpyHtoD(dArti, &rec, sizeof(rec));
 
         struct Params { uint64_t arti; float invLengthScale; uint32_t pad; } prm = {
@@ -236,16 +250,16 @@ PXG_TEST(artiJcalcPhaseA)
         for (uint32_t i = 0; i < NB_LINKS; ++i)
             wantFrames[i] = spec[i].updateFrames ? 1 : 0;
 
-        if (sub.confiDirty || sub.dataDirty)
+        if (sub.confiDirty || dataDirty)
         {
             float scale[NB_LINKS];
             std::memcpy(scale, wantScale.data(), NB_LINKS * 4);   // starts as poison
-            if (sub.confiDirty)
+            if (cfmScaleDirty)
             {
                 scale[0] = sub.fixBase ? 0.0f : linkCfmScale[0] * INV_LENGTH_SCALE;
                 std::memcpy(wantScale.data(), &scale[0], 4);
             }
-            if (sub.dataDirty)
+            if (dataDirty)
             {
                 const float c0 = sub.fixBase ? 0.0f : linkInvMass[0] * scale[0];
                 std::memcpy(wantCfms.data(), &c0, 4);
@@ -285,12 +299,12 @@ PXG_TEST(artiJcalcPhaseA)
 
                 const uint32_t off = spec[linkID].jointOffset;
                 std::memcpy(wantOff.data() + linkID * 4, &off, 4);
-                if (sub.confiDirty)
+                if (cfmScaleDirty)
                 {
                     scale[linkID] = linkCfmScale[linkID] * INV_LENGTH_SCALE;
                     std::memcpy(wantScale.data() + linkID * 4, &scale[linkID], 4);
                 }
-                if (sub.dataDirty)
+                if (dataDirty)
                 {
                     const float c = linkInvMass[linkID] * scale[linkID];
                     std::memcpy(wantCfms.data() + linkID * 4, &c, 4);
@@ -340,13 +354,13 @@ PXG_TEST(artiJcalcPhaseA)
         std::memset(&gotRec, 0, sizeof(gotRec));
         shim.memcpyDtoH(&gotRec, dArti, sizeof(gotRec));
         const uint32_t wantConfi = 0;   // always cleared when the phase runs...
-        const uint32_t wantConfiFinal = (sub.confiDirty || sub.dataDirty) ? wantConfi
+        const uint32_t wantConfiFinal = (sub.confiDirty || dataDirty) ? wantConfi
                                                                           : (sub.confiDirty ? 1u : 0u);
         if (uint32_t(gotRec.data.confiDirty ? 1 : 0) != wantConfiFinal)
             fail("confiDirty", 0, gotRec.data.confiDirty ? 1u : 0u, wantConfiFinal);
-        // updateDirty must be left ALONE -- the CUDA holds it for phase C
-        if (gotRec.data.updateDirty != (sub.dataDirty ? 1u : 0u))
-            fail("updateDirty", 0, gotRec.data.updateDirty, sub.dataDirty ? 1u : 0u);
+        // updateDirty must be left ALONE -- the block copy that follows clears it
+        if (gotRec.data.updateDirty != (sub.updateDirty))
+            fail("updateDirty", 0, gotRec.data.updateDirty, sub.updateDirty);
         if (gotRec.data.flags != PxU8(sub.fixBase ? PxArticulationFlag::eFIX_BASE : 0))
             fail("flags (clobbered by the confiDirty byte write)", 0, gotRec.data.flags,
                  sub.fixBase ? 1u : 0u);
@@ -355,7 +369,7 @@ PXG_TEST(artiJcalcPhaseA)
 
     PXG_CHECK_MSG(bad == 0, "%zu region(s)/flag(s) wrong", bad);
     std::printf("  jcalc phase A: 4 links (revolute/spherical-2dof/prismatic), jointOffset "
-                "0/1/3, 4 dirty-flag combinations -- joint frames bit-exact vs the engine\n");
+                "0/1/3, 7 dirty-flag combinations -- joint frames bit-exact vs the engine\n");
 }
 
 } // namespace

@@ -27,7 +27,7 @@
 // P5 Step 4: empirical layout proof for the PxgBroadPhaseDescGpu mirror.
 // Fills a REAL engine PxgBroadPhaseDesc (the exact struct the engine DMAs to
 // the device) with distinct sentinels, uploads the raw bytes, and the
-// bpDescProbe kernel reads 57 fields spanning the whole struct through the
+// bpDescProbe kernel reads 58 fields spanning the whole struct through the
 // Slang mirror.  A single wrong offset — missing padding, wrong array stride,
 // engine struct drift — mismatches bitwise.  Every bpDesc-walking kernel
 // conversion rests on this proof.
@@ -38,6 +38,7 @@
 #include "foundation/PxBounds3.h"
 #include "PxgBroadPhaseDesc.h"
 
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -55,6 +56,21 @@ static std::vector<uint8_t> bpDescLoader(const char* file) { return loadShaderBl
 static uint64_t sent(uint32_t idx) { return 0xA000000000000100ull + uint64_t(idx) * 0x300007ull; }
 // Distinct 32-bit sentinel per probed uint field.
 static uint32_t sent32(uint32_t idx) { return 0x50000021u + idx * 0x10009u; }
+
+// The 5.13 tail: incrementalWarpComparisons is new and totalIncrementalComparisons
+// grew to PxU64, so everything behind incrementalComparisons moved.  These are
+// the offsets pxgSlangBpDesc.slang annotates.
+static_assert(offsetof(physx::PxgBroadPhaseDesc, incrementalComparisons) == 832, "incrementalComparisons");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, incrementalWarpComparisons) == 856, "incrementalWarpComparisons");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, incrementalBlockComparisons) == 880, "incrementalBlockComparisons");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, aggReportBlock) == 904, "aggReportBlock");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, actorReportBlock) == 920, "actorReportBlock");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, totalIncrementalComparisons) == 936, "totalIncrementalComparisons");
+static_assert(sizeof(physx::PxgBroadPhaseDesc::totalIncrementalComparisons) == 24, "totals are PxU64[3]");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, max_found_lost_pairs) == 960, "max_found_lost_pairs");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, max_found_lost_agg_pairs) == 964, "max_found_lost_agg_pairs");
+static_assert(offsetof(physx::PxgBroadPhaseDesc, found_lost_pairs_overflow_flags) == 968, "overflow flag");
+static_assert(sizeof(physx::PxgBroadPhaseDesc) == 976, "PxgBroadPhaseDesc size");
 
 PXG_TEST(bpDescLayout)
 {
@@ -120,11 +136,12 @@ PXG_TEST(bpDescLayout)
     d.startPointHandles[1][2] = reinterpret_cast<PxU32*>(sent(p++));
     d.boxProjectionRanks[1] = reinterpret_cast<PxU32*>(sent(p++));
     d.incrementalComparisons[0] = reinterpret_cast<PxU32*>(sent(p++));
-    d.incrementalBlockComparisons[2] = reinterpret_cast<PxU32*>(sent(p++));
+    d.incrementalWarpComparisons[1] = reinterpret_cast<PxU64*>(sent(p++));
+    d.incrementalBlockComparisons[2] = reinterpret_cast<PxU64*>(sent(p++));
     d.aggReportBlock[1] = reinterpret_cast<PxU32*>(sent(p++));
     d.actorReportBlock[0] = reinterpret_cast<PxU32*>(sent(p++));
-    d.totalIncrementalComparisons[0] = sent32(u++);
-    d.totalIncrementalComparisons[2] = sent32(u++);
+    d.totalIncrementalComparisons[0] = sent(p++); // 5.13: u64 VALUE
+    d.totalIncrementalComparisons[2] = sent(p++);
     d.max_found_lost_pairs = sent32(u++);
     d.max_found_lost_agg_pairs = sent32(u++);
     d.found_lost_pairs_overflow_flags = true;
@@ -180,6 +197,7 @@ PXG_TEST(bpDescLayout)
     expect.push_back(uint64_t(d.startPointHandles[1][2]));
     expect.push_back(uint64_t(d.boxProjectionRanks[1]));
     expect.push_back(uint64_t(d.incrementalComparisons[0]));
+    expect.push_back(uint64_t(d.incrementalWarpComparisons[1]));
     expect.push_back(uint64_t(d.incrementalBlockComparisons[2]));
     expect.push_back(uint64_t(d.aggReportBlock[1]));
     expect.push_back(uint64_t(d.actorReportBlock[0]));

@@ -100,6 +100,7 @@ void bpDescProbe(uint3 dtid : SV_DispatchThreadID)
     o[i++] = d.startPointHandles[5];  // [1][2]
     o[i++] = d.boxProjectionRanks[1];
     o[i++] = d.incrementalComparisons[0];
+    o[i++] = d.incrementalWarpComparisons[1];
     o[i++] = d.incrementalBlockComparisons[2];
     o[i++] = d.aggReportBlock[1];
     o[i++] = d.actorReportBlock[0];

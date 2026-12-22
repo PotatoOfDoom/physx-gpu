@@ -32,7 +32,7 @@
 #
 # ---------------------------------------------------------------------------
 # (The 98 / 29 / 403 / 461 figures above are P9.65's, against the PhysX 5.6.1
-# registry of 501.  Under 5.12 the registry holds 487 and 414 are mapped; the 73
+# registry of 501.  Under 5.13 the registry holds 488 and 415 are mapped; the 73
 # unmapped rows split 12 ORPHAN / 58 STANDALONE / 3 ENGINE, and the 3 are the
 # entries left below, each with the reason it is not work.)
 #

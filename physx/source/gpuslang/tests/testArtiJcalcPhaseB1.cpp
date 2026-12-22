@@ -57,6 +57,10 @@
 //   the second with a 70-link chain so path indices run past 63.  A kernel that
 //   hard-codes word 0, or shifts by `index` instead of `index % 64`, passes the
 //   first case and fails the second.
+//
+// 5.13: the root block also gets mParents = DY_ARTICULATION_LINK_NONE,
+// mJointOffset = 0 and mRw = 0 (5.12 left all five words stale, i.e. at poison
+// here).
 
 #include "pxgTestFramework.h"
 #include "PxgCudaShim.h"
@@ -64,6 +68,7 @@
 #include "PxArticulationTendonData.h"
 #include "PxgArticulation.h"
 #include "PxgArticulationLink.h"
+#include "DyVArticulation.h"
 
 #include <cstring>
 #include <vector>
@@ -261,6 +266,13 @@ PXG_TEST(artiJcalcPhaseB1)
             putU8(wantLink, offsetof(PxgArticulationBlockLinkData, mRetainsAcceleration) + L,
                   root.retainsAccelerations ? 1u : 0u);
             putU8(wantLink, offsetof(PxgArticulationBlockLinkData, mDofs) + L, 0u);
+            // the root has no inbound joint or parent link (5.13)
+            putU32(wantLink, offsetof(PxgArticulationBlockLinkData, mParents) + size_t(L) * 4,
+                   DY_ARTICULATION_LINK_NONE);
+            putU32(wantLink, offsetof(PxgArticulationBlockLinkData, mJointOffset) + size_t(L) * 4, 0u);
+            putF(wantLink, offsetof(PxgArticulationBlockLinkData, mRw_x) + size_t(L) * 4, 0.0f);
+            putF(wantLink, offsetof(PxgArticulationBlockLinkData, mRw_y) + size_t(L) * 4, 0.0f);
+            putF(wantLink, offsetof(PxgArticulationBlockLinkData, mRw_z) + size_t(L) * 4, 0.0f);
 
             const size_t damp =
                 offsetof(PxgArticulationBlockLinkData,

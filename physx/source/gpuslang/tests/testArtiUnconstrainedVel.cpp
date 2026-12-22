@@ -71,6 +71,11 @@
 //   lane 2  REFRESH  confiDirty=0, updateDirty!=0, block index PRE-SEEDED
 //   lane 3  CLEAN    confiDirty=0, updateDirty=0,  block index PRE-SEEDED
 //
+// 5.13: the full rebuild clears updateDirty as the refresh does, so it comes back 0
+// in every case (5.12 left it set after a REFILL, and the next frame refreshed the
+// same blocks again); and cfmScale is recomputed for REFRESH, whose updateDirty
+// carries eDIRTY_LINKS, but not for REFILL, whose does not.
+//
 // Lanes 2 and 3 have their block header pre-seeded with mNumLinks = 1 while the
 // RECORD says 2.  That is the discriminator for the else-branch: the wrapper
 // must take numLinks from the BLOCK, so its link-velocity loop must run over 1
@@ -264,6 +269,8 @@ PXG_TEST(artiUnconstrainedVel)
     std::vector<PxU32> parents(size_t(NB_ARTI) * L_STRIDE, 0u);
     std::vector<PxU32> jointOffsets(size_t(NB_ARTI) * L_STRIDE, 0u);
     std::vector<PxReal> cfmScale(size_t(NB_ARTI) * L_STRIDE, 0.0f);
+    for (size_t x = 0; x < cfmScale.size(); ++x)
+        cfmScale[x] = -1.0f - float(x);     // stale: recognisable where phase A must not write
     std::vector<PxReal> cfms(size_t(NB_ARTI) * L_STRIDE, 0.0f);
     std::vector<PxgArticulationLinkProp> props(size_t(NB_ARTI) * L_STRIDE);
     std::memset(props.data(), 0, props.size() * sizeof(PxgArticulationLinkProp));
@@ -554,6 +561,7 @@ PXG_TEST(artiUnconstrainedVel)
         r.data.flags = PxU8(0x20u | (k & 1u));   // a distinct bit plus a per-lane one
         const Case c = caseOf(k);
         r.data.confiDirty = (c == CASE_FULL || c == CASE_CONFI_SEEDED);
+        // eDIRTY_LINKS is what makes phase A recompute cfmScale without confiDirty;
         // the REFRESH lane carries the tendon and mimic bits as well, because the
         // three update copies are guarded by them AFTER jcalcRefreshBlocks has
         // zeroed updateDirty -- a wrapper that re-reads the field there sees 0
@@ -563,6 +571,7 @@ PXG_TEST(artiUnconstrainedVel)
                 ? PxU32(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS)
                 : (c == CASE_REFRESH)
                       ? PxU32(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS
+                              | Dy::ArticulationDirtyFlag::eDIRTY_LINKS
                               | Dy::ArticulationDirtyFlag::eDIRTY_SPATIAL_TENDON
                               | Dy::ArticulationDirtyFlag::eDIRTY_FIXED_TENDON
                               | Dy::ArticulationDirtyFlag::eDIRTY_MIMIC_JOINT)
@@ -779,6 +788,7 @@ PXG_TEST(artiUnconstrainedVel)
         std::vector<uint8_t> tj(tjImg.size()), mj(mjImg.size()), bf(bfImg.size());
         std::vector<PxU32> sbi(BODY_SIM_SLOTS);
         std::vector<PxgArticulation> outRecs(NB_ARTI);
+        std::vector<PxReal> outCfmScale(cfmScale.size()), outCfms(cfms.size());
         shim.memcpyDtoH(ab.data(), dAB, ab.size());
         shim.memcpyDtoH(lk.data(), dLK, lk.size());
         shim.memcpyDtoH(df.data(), dDF, df.size());
@@ -790,6 +800,8 @@ PXG_TEST(artiUnconstrainedVel)
         shim.memcpyDtoH(bf.data(), dBF, bf.size());
         shim.memcpyDtoH(sbi.data(), dSolverBodyIdx, sbi.size() * sizeof(PxU32));
         shim.memcpyDtoH(outRecs.data(), dArtis, outRecs.size() * sizeof(PxgArticulation));
+        shim.memcpyDtoH(outCfmScale.data(), dCfmScale, outCfmScale.size() * sizeof(PxReal));
+        shim.memcpyDtoH(outCfms.data(), dCfms, outCfms.size() * sizeof(PxReal));
 
         auto fail = [&](const char* what, uint32_t k, uint64_t got, uint64_t want) {
             if (bad < 16)
@@ -862,10 +874,9 @@ PXG_TEST(artiUnconstrainedVel)
                 if (gotFlags != wantFlags) fail("mFlags", k, gotFlags, wantFlags);
             }
 
-            // -- the record side: phase A clears confiDirty, and ONLY the refresh
-            //    branch clears updateDirty.  This is what separates "the refresh
-            //    ran" from "the fill ran", and it is the one witness phase A has
-            //    that survives into a wrapper-level check.
+            // -- the record side: phase A clears confiDirty, and BOTH block-copy
+            //    branches clear updateDirty (5.13; until 5.12 the full rebuild left
+            //    it set).  The CLEAN lane starts at 0, so 0 is the answer throughout.
             {
                 const PxgArticulation& o = outRecs[POOL[k]];
                 const bool phaseARan = (recs[POOL[k]].data.confiDirty != 0)
@@ -873,9 +884,52 @@ PXG_TEST(artiUnconstrainedVel)
                 const uint32_t wantConfi = 0u;   // set or not, phase A leaves it 0
                 if (uint32_t(o.data.confiDirty ? 1u : 0u) != wantConfi && phaseARan)
                     fail("confiDirty not cleared by phase A", k, o.data.confiDirty ? 1u : 0u, 0u);
-                const uint32_t wantUpd = refreshed ? 0u : recs[POOL[k]].data.updateDirty;
-                if (o.data.updateDirty != wantUpd)
-                    fail("updateDirty", k, o.data.updateDirty, wantUpd);
+                if (o.data.updateDirty != 0u)
+                    fail("updateDirty not cleared", k, o.data.updateDirty, 0u);
+
+                // cfmScale: confiDirty || (updateDirty & eDIRTY_LINKS); cfms: dataDirty,
+                // from whatever cfmScale then holds.  The odd lanes have a fixed base,
+                // whose root gets zeros instead.
+                const PxgArticulationData& in = recs[POOL[k]].data;
+                const bool scaleDirty = in.confiDirty
+                    || (in.updateDirty & Dy::ArticulationDirtyFlag::eDIRTY_LINKS) != 0u;
+                for (uint32_t i = 0; i < NB_LINKS; ++i)
+                {
+                    const size_t x = size_t(k) * L_STRIDE + i;
+                    const bool fixedRoot =
+                        i == 0 && (in.flags & PxArticulationFlag::eFIX_BASE) != 0;
+                    const float wantScale =
+                        !scaleDirty ? cfmScale[x]
+                                    : (fixedRoot ? 0.0f : links[x].cfmScale * desc.invLengthScale);
+                    const float wantCfm =
+                        (in.updateDirty == 0u) ? cfms[x]
+                                               : (fixedRoot ? 0.0f : props[x].invMass * wantScale);
+                    if (bits(outCfmScale[x]) != bits(wantScale))
+                        fail("cfmScale", k, bits(outCfmScale[x]), bits(wantScale));
+                    if (bits(outCfms[x]) != bits(wantCfm))
+                        fail("cfms", k, bits(outCfms[x]), bits(wantCfm));
+                }
+            }
+
+            // -- the root block's joint fields (5.13): written by the full rebuild
+            //    only, and nothing after it may touch them --
+            {
+                const size_t at4 = size_t(lane) * 4;
+                const uint32_t stale = 0xABABABABu;
+                const struct { const char* name; size_t off; uint32_t want; } rootFields[] = {
+                    { "root mParents", offsetof(PxgArticulationBlockLinkData, mParents),
+                      DY_ARTICULATION_LINK_NONE },
+                    { "root mJointOffset", offsetof(PxgArticulationBlockLinkData, mJointOffset), 0u },
+                    { "root mRw_x", offsetof(PxgArticulationBlockLinkData, mRw_x), 0u },
+                    { "root mRw_y", offsetof(PxgArticulationBlockLinkData, mRw_y), 0u },
+                    { "root mRw_z", offsetof(PxgArticulationBlockLinkData, mRw_z), 0u },
+                };
+                for (const auto& f : rootFields)
+                {
+                    const uint32_t got = getU32(lk, lkB + f.off + at4);
+                    const uint32_t want = filled ? f.want : stale;
+                    if (got != want) fail(f.name, k, got, want);
+                }
             }
 
             // -- initialize(): mDeltaQ is the IDENTITY quaternion, not zero --

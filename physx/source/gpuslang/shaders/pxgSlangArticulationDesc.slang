@@ -423,6 +423,8 @@ public static const uint PXG_ARTI_DATA_CONFI_DIRTY                      =     27
 public static const uint PXG_ARTI_DATA_UPDATE_DIRTY                     =     12;
 public static const uint PXG_ARTI_DATA_gpuDirtyFlag                      =      8;
 public static const uint PXG_ARTI_LINK_PROP_INV_MASS                    =     12;
+public static const uint PXG_ARTI_LINK_INITIAL_ANG_VEL                  =      0;   // xyz; .w is penBiasClamp
+public static const uint PXG_ARTI_LINK_INITIAL_LIN_VEL                  =     16;   // xyz; .w is invMass
 public static const uint PXG_ARTI_LINK_CFM_SCALE                        =     72;
 public static const uint PXG_ARTI_FLAG_FIX_BASE                         =      1;
 // PxgArtiStateDirtyFlag (P8.94d): the block's mStateDirty is a MASK over these
@@ -498,4 +500,30 @@ public uint artiU16Field(uint64_t artiRecord, uint fieldByteOffset)
 public uint artiU32Field(uint64_t artiRecord, uint fieldByteOffset)
 {
     return (Ptr<uint>(artiRecord + uint64_t(fieldByteOffset)))[0];
+}
+
+// clearRootVelocity (PxgArticulation.h, 5.13): zeroes the root velocity in the root link
+// record and in motionVelocities, the copies jcalc loads into the solver block data.  The
+// .w halves (penBiasClamp @12, invMass @28) are unrelated fields and stay.  One lane only.
+public void artiClearRootVelocity(uint64_t articulation)
+{
+    Ptr<uint> mv = Ptr<uint>(artiPtrField(articulation, PXG_ARTI_MOTION_VELOCITIES));
+    for (uint i = 0u; i < 6u; ++i)
+        mv[i] = 0u;
+    const uint64_t rootLink = artiPtrField(articulation, PXG_ARTI_LINKS);
+    Ptr<uint> ang = Ptr<uint>(rootLink + PXG_ARTI_LINK_INITIAL_ANG_VEL);
+    Ptr<uint> lin = Ptr<uint>(rootLink + PXG_ARTI_LINK_INITIAL_LIN_VEL);
+    for (uint i = 0u; i < 3u; ++i)
+    {
+        ang[i] = 0u;
+        lin[i] = 0u;
+    }
+}
+
+// Whether u32 `word` of an array of PxgArticulationLink records belongs to a link
+// velocity (the xyz of initialAngVel or initialLinVel).
+public bool artiIsLinkVelocityWord(uint word)
+{
+    const uint w = word % (PXG_ARTI_LINK_SIZE >> 2);
+    return w < 7u && w != 3u;
 }

@@ -33,12 +33,14 @@
 // What the fixture is shaped to see:
 //  * maxLinks 70 -> wordSize 2, chains of 60..70 links (every 7th re-parents
 //    to i-3), so word-1 path bits are REAL on the longer lanes;
-//  * commonNode rotation per lane: the root (0 -- the walk runs dry and the
+//  * commonNode rotation per lane: the root (0 -- the walk stops at bit 0 and the
 //    tail reads the ROOT's scratch), a word-0 ancestor, a word-1 ancestor
-//    (>= 64: the break leaves word 0's bits to be processed -- the engine's
-//    break-exits-one-word spelling, counted and REQUIRED), and the deepest
-//    link's parent (a one-hop walk);
-//  * path bits exclude the root (the engine's own data never carries bit 0);
+//    (>= 64: 5.13 ends the WHOLE walk there, so word 0's bits must stay
+//    unprocessed -- the 5.12 break left word 1 only and propagated them;
+//    the skipped bits are counted and REQUIRED), and the deepest link's
+//    parent (a one-hop walk);
+//  * path bits include the root, as the engine's do (jcalc sets bit 0 in every
+//    link's row): only the common-node stop keeps the walk off link 0;
 //  * dirtyFlags without eHAS_IMPULSES on every third lane: the slab phase
 //    must be SKIPPED (pairs stay live, impulses stay unconsumed) while the
 //    walk and the 6x6 tail still run;
@@ -133,8 +135,10 @@ static void a2Path(uint32_t lane, uint64_t words[2], std::vector<uint32_t>& path
         path.push_back(c);
         c = a2Parent(c);
     }
-    // the root's bit stays clear -- the engine's per-partition paths never
-    // carry it (cf. the assert in artiPropagateVelocityInternal)
+    // the root's bit, which every link's row carries and
+    // artiComputeDependencies ORs into the per-partition paths; it is not a
+    // hop, so `path` (the common-node candidates) leaves it out
+    words[0] |= 1u;
 }
 
 static uint32_t a2CommonNode(uint32_t lane, const std::vector<uint32_t>& path)
@@ -142,7 +146,7 @@ static uint32_t a2CommonNode(uint32_t lane, const std::vector<uint32_t>& path)
     if (lane == A2_REST_LANE)                      // the resting pair: one hop
         return path.size() > 1 ? path[1] : 0u;
     const uint32_t mode = lane % 4u;
-    if (mode == 0u) return 0u;                     // root: the walk runs dry
+    if (mode == 0u) return 0u;                     // root: a walk down to bit 0
     if (mode == 3u) return path.size() > 1 ? path[1] : 0u;   // one-hop walk
     if (mode == 2u)
     {
@@ -299,7 +303,7 @@ PXG_TEST(artiAvgImpulse2)
     std::vector<physx::PxgArticulationBlockData> wantAb = abImg;
     std::vector<physx::PxgArticulationBlockLinkData> wantLk = lkImg;
     std::vector<physx::PxgArticulationBlockDofData> wantDf = dfImg;
-    uint32_t slabHits = 0, walkHits = 0, lowerWordHits = 0;
+    uint32_t slabHits = 0, walkHits = 0, skippedLowerBits = 0;
     pxgref::gAiPosZeroDotHits = 0;
     for (uint32_t lane = 0; lane < A2_LANES; ++lane)
     {
@@ -308,13 +312,13 @@ PXG_TEST(artiAvgImpulse2)
                           wantDf.data(), lane, A2_MAX_LINKS, A2_LANES, A2_NB_SLABS,
                           scale, pathWords.data(), A2_WORDSIZE,
                           io[lane * 3 + 1], io[lane * 3 + 2], lane,
-                          slabHits, walkHits, lowerWordHits);
+                          slabHits, walkHits, skippedLowerBits);
     }
     const uint32_t posZeroDotHits = pxgref::gAiPosZeroDotHits;
-    std::printf("[ info ] avg2: slabHits %u, walkHits %u, lowerWordHits %u, +0 dual products %u\n",
-                slabHits, walkHits, lowerWordHits, posZeroDotHits);
+    std::printf("[ info ] avg2: slabHits %u, walkHits %u, skippedLowerBits %u, +0 dual products %u\n",
+                slabHits, walkHits, skippedLowerBits, posZeroDotHits);
     PXG_CHECK_MSG(slabHits > 0 && walkHits > 0, "coverage hole");
-    PXG_CHECK_MSG(lowerWordHits > 0, "the break-exits-one-word case never ran");
+    PXG_CHECK_MSG(skippedLowerBits > 0, "no common node in word 1 with path bits in word 0");
     PXG_CHECK_MSG(posZeroDotHits > 0, "no +0 dual product reached the null-jointForce hop");
 
     // P9.86c: the `-dot` twin (the port's pre-P9.86 adPropagateImpulseW call,

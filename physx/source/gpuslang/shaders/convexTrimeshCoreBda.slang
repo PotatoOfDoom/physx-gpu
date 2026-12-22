@@ -286,6 +286,9 @@ void convexTrimeshNarrowphase(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_Grou
                                 : ((lane == 1u) ? s.triLocVerts1
                                 : ((lane == 2u) ? s.triLocVerts2 : float3(0.0f, 0.0f, 0.0f)));
 
+            const float minSeparation = pcMinSeparation(separation, s.contactDist, s.triLocVerts0,
+                                                        s.triLocVerts1, s.triLocVerts2);
+
             float4 plane0 = float4(csPlaneN(faceIndex1), csPlaneD(faceIndex1));
             float4 plane1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (faceIndex2 != 0xffffffffu)
@@ -317,7 +320,8 @@ void convexTrimeshNarrowphase(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_Grou
 
                         numContactsGenerated =
                             pcPolyClip(lane, plane0, verts0, nbVerts0, triPlane, verts1,
-                                       minNormal, s.contactDist, 0xffffffffu, numContactsGenerated);
+                                       minNormal, minSeparation, s.contactDist, 0xffffffffu,
+                                       numContactsGenerated);
                     }
                 }
 

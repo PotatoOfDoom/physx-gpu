@@ -49,6 +49,9 @@
 //  * the root static solve under !fixBase (a % 3 == 0 is fixed) && doStatic,
 //    with constraintCounts0 = link0.mNbStaticJoints and storeParentDeltaV
 //    captured BEFORE the solve mutates parentDeltaV;
+//  * 5.13: parentDeltaV / storeParentDeltaV = M * -rootDeferredZ under !fixBase
+//    ALONE -- the doStatic == false round requires free roots with a nonzero
+//    delta, which 5.12 left at zero;
 //  * erp = the articulation bias coefficient as passed (5.12: no min(0.7, .)
 //    clamp) -- rounds with 0.9, 0.5 and 0.7;
 //  * sceneDt read from the DESCRIPTOR at 48, distinct from the dt argument;
@@ -616,7 +619,7 @@ static void ilSeed(IlArena& B, uint32_t salt)
 static void ilMirror(IlArena& W, bool velIter, bool residual, bool extEvery, bool doFDPL,
                      uint32_t doVelLimit, bool doStatic, float biasCoefficient,
                      uint32_t& hasImpulses, uint32_t& fixSkips, uint32_t& rootStatics,
-                     uint32_t& rootJointsLive)
+                     uint32_t& rootJointsLive, uint32_t& rootDeltaNoStatic)
 {
     const float erp = biasCoefficient;   // 5.12: no PxMin(0.7f, .) clamp
     (void)residual;   // 5.12: no residual reporting
@@ -649,21 +652,31 @@ static void ilMirror(IlArena& W, bool velIter, bool residual, bool extEvery, boo
         UnAlignedSpatialVector parentImp(PxVec3(0.f), PxVec3(0.f));
         RefError err, contactErr;
 
-        if (!fixBase && doStatic)
+        if (!fixBase)
         {
-            ++rootStatics;
-            const uint32_t constraintCounts0 = lk[0].mNbStaticJoints[lane];
-            if (constraintCounts0) ++rootJointsLive;
+            // 5.13: the root deltaV is computed whether or not the statics are solved
+            // (up to 5.12 both conditions guarded it, and doStatic == false left it zero)
             Dy::SpatialMatrix M;
             loadSpatialMatrix(ab.mInvSpatialArticulatedInertia, lane, M);
-            const UnAlignedSpatialVector mv0 = loadSpatialVector(lk[0].mMotionVelocity, lane);
             parentDeltaV = M * -rootDeferredZ;
-            UnAlignedSpatialVector rootVel = mv0 + parentDeltaV;
             storeParentDeltaV = parentDeltaV;
-            refSolveStaticLane(lk[0], lane, W.bt.data(), W.ch.data(), W.fh.data(), W.cp.data(),
-                               W.fp.data(), W.jh.data(), W.jr.data(), W.rs.data(),
-                               IL_ELAPSED, minPen, false,
-                               rootVel, parentImp, parentDeltaV, contactErr, constraintCounts0, NULL);
+
+            if (doStatic)
+            {
+                ++rootStatics;
+                const uint32_t constraintCounts0 = lk[0].mNbStaticJoints[lane];
+                if (constraintCounts0) ++rootJointsLive;
+                const UnAlignedSpatialVector mv0 = loadSpatialVector(lk[0].mMotionVelocity, lane);
+                UnAlignedSpatialVector rootVel = mv0 + parentDeltaV;
+                refSolveStaticLane(lk[0], lane, W.bt.data(), W.ch.data(), W.fh.data(), W.cp.data(),
+                                   W.fp.data(), W.jh.data(), W.jr.data(), W.rs.data(),
+                                   IL_ELAPSED, minPen, false,
+                                   rootVel, parentImp, parentDeltaV, contactErr, constraintCounts0, NULL);
+            }
+            else if (parentDeltaV.top.magnitudeSquared() + parentDeltaV.bottom.magnitudeSquared() > 0.f)
+            {
+                ++rootDeltaNoStatic;
+            }
         }
         else if (fixBase && doStatic)
         {
@@ -735,17 +748,18 @@ static size_t ilRun(PxgCudaShim& shim, bool velIter, bool residual, bool extEver
 
     IlArena W = A;
     uint32_t hasImpulses = 0, fixSkips = 0, rootStatics = 0, rootJointsLive = 0;
+    uint32_t rootDeltaNoStatic = 0;
     gPropImpNullJfPosZeroDot = 0;
     ilMirror(W, velIter, residual, extEvery, doFDPL, doVelLimit, doStatic, biasCoefficient,
-             hasImpulses, fixSkips, rootStatics, rootJointsLive);
+             hasImpulses, fixSkips, rootStatics, rootJointsLive, rootDeltaNoStatic);
     gIlNullJfPosZeroDot += gPropImpNullJfPosZeroDot;
     {
         // P9.86d: the `-dot` twin over the same inputs (see gIlNullJfPosZeroDot)
         IlArena T = A;
-        uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+        uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
         gPropImpNullJfNegDot = true;
         ilMirror(T, velIter, residual, extEvery, doFDPL, doVelLimit, doStatic, biasCoefficient,
-                 h0, h1, h2, h3);
+                 h0, h1, h2, h3, h4);
         gPropImpNullJfNegDot = false;
         auto words = [](const void* x, const void* y, size_t bytes) {
             size_t n = 0;
@@ -775,13 +789,17 @@ static size_t ilRun(PxgCudaShim& shim, bool velIter, bool residual, bool extEver
     }
 
     std::printf("[ info ] launch(vel=%d res=%d ext=%d fdpl=%d vlim=%u stat=%d): "
-                "hasImpulses %u, fixSkips %u, rootStatics %u (joints live %u)\n",
+                "hasImpulses %u, fixSkips %u, rootStatics %u (joints live %u), rootDeltaNoStatic %u\n",
                 velIter ? 1 : 0, residual ? 1 : 0, extEvery ? 1 : 0, doFDPL ? 1 : 0,
-                doVelLimit, doStatic ? 1 : 0, hasImpulses, fixSkips, rootStatics, rootJointsLive);
+                doVelLimit, doStatic ? 1 : 0, hasImpulses, fixSkips, rootStatics, rootJointsLive,
+                rootDeltaNoStatic);
     PXG_CHECK_MSG(hasImpulses > 0, "impulse-average coverage hole");
     if (doStatic)
         PXG_CHECK_MSG(fixSkips > 0 && rootStatics > 0 && rootJointsLive > 0,
                       "root-static coverage hole");
+    else
+        PXG_CHECK_MSG(rootDeltaNoStatic > 0,
+                      "no free root with a nonzero deltaV and the statics off");
     PXG_CHECK_MSG(std::memcmp(W.ab.data(), A.ab.data(), W.ab.size() * sizeof(W.ab[0])) != 0,
                   "vacuous");
 

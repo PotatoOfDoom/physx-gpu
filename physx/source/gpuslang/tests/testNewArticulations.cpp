@@ -24,16 +24,18 @@
 //
 // Copyright (c) 2008-2025 NVIDIA Corporation. All rights reserved.
 
-// P8.65: engine-ABI fixture for newArticulationsLaunch (newArticulationsBda.slang).
+// P8.65: engine-ABI fixture for newArticulationsLaunch (newArticulationsBda.slang),
+// and for markArticulationSlotsEmptyLaunch (markArticulationSlotsEmptyBda.slang, 5.13)
+// at the end of the file.
 //
 // The kernel takes a real PxgUpdateArticulationDesc and fills the persistent
 // mArticulationPool plus every per-articulation array the staged records point
-// at.  This fixture drives it with TWO articulations that differ in every way
+// at.  This fixture drives it with TWO articulations (plus fillers and C) that differ in every way
 // that could hide a bug:
 //
 //   * their pool slots are 3 and 1 — neither equals its warp index, so reading
 //     `data.index` and using the warp index instead are distinguishable, and
-//     slots 0/2/4 must stay poisoned;
+//     slots 0/2/12/14 must stay poisoned;
 //   * their source slices start at linkStartIndex 1 and 5, so a shader that
 //     ignores startIndex reads the wrong links;
 //   * A has one spatial tendon (3 attachments), one fixed tendon (2 tendon
@@ -45,7 +47,14 @@
 //     zero-fills.  Because `offset` only advances on the branches that are
 //     taken, A's forces come from dofData[+5] while B's target positions come
 //     from dofData[+2]: a shader that advanced the offset unconditionally, or
-//     never, reads the wrong slice for both.
+//     never, reads the wrong slice for both;
+//   * C has 300 dofs, all clean: the zero-fills are sized by the full PxU16
+//     numJointDofs (5.13), so entries 44..299 (300 & 0xFF = 44) must be zero
+//     too -- until 5.12 a PxU8 read of the count left them unset;
+//   * A and the odd fillers are eFIX_BASE: the root velocity of the copied root
+//     link record is cleared (clearRootVelocity, 5.13), its .w halves
+//     (penBiasClamp, invMass) and the other links are not.  B, C and the even
+//     fillers have every flag BUT eFIX_BASE and keep the staged velocity.
 //
 // Every constant the shader addresses with is pinned below to host-side
 // sizeof/offsetof of the REAL engine structs by static_assert.  That is the
@@ -136,6 +145,10 @@ static_assert(offsetof(PxgArticulation, fixedTendons) == 312, "PXG_ARTI_FIXED_TE
 static_assert(offsetof(PxgArticulation, mimicJointCores) == 336, "PXG_ARTI_MIMIC_JOINT_CORES");
 
 static_assert(sizeof(PxgArticulationLink) == 80, "PXG_ARTI_LINK_SIZE");
+// 5.13: the words clearRootVelocity zeroes, and the flag that asks for it
+static_assert(offsetof(PxgArticulationLink, initialAngVel) == 0, "PXG_ARTI_LINK_INITIAL_ANG_VEL");
+static_assert(offsetof(PxgArticulationLink, initialLinVel) == 16, "PXG_ARTI_LINK_INITIAL_LIN_VEL");
+static_assert(uint32_t(PxArticulationFlag::eFIX_BASE) == 1, "PXG_ARTI_FLAG_FIX_BASE");
 static_assert(sizeof(PxgArticulationLinkProp) == 16, "PXG_ARTI_LINK_PROP_SIZE");
 static_assert(sizeof(PxgArticulationLinkSleepData) == 32, "PXG_ARTI_LINK_SLEEP_DATA_SIZE");
 static_assert(sizeof(Dy::ArticulationBitField) == 8, "PXG_ARTI_BITFIELD_SIZE");
@@ -197,6 +210,9 @@ static_assert(offsetof(PxgUpdateArticulationDesc, mNbNewArticulations) == 208, "
 
 // the launch geometry the shader hard-codes as NA_WARPS_PER_BLOCK
 static_assert(physx::PxgSimulationCoreKernelBlockDim::NEW_ARTICULATION == 256, "NEW_ARTICULATION blockDim");
+// numthreads of markArticulationSlotsEmptyLaunch
+static_assert(physx::PxgSimulationCoreKernelBlockDim::MARK_ARTICULATION_SLOTS_EMPTY == 256,
+              "MARK_ARTICULATION_SLOTS_EMPTY blockDim");
 
 // the dirty-flag bits
 static_assert(uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_POSITIONS) == 2, "DIRTY_POSITIONS");
@@ -244,6 +260,7 @@ struct ArtiSpec
     uint32_t nbLinks, numDofs, nbSpatial, nbFixed, numMimic, numPathToRoots;
     uint32_t linkStart, dofStart, spatialStart, fixedStart, mimicStart, pathStart;
     uint32_t dirtyFlags;
+    uint8_t flags;   // PxArticulationFlags
 
     size_t oLinks, oWake, oProps, oParents, oChildren, oB2W, oB2A, oJoints, oJointData;
     size_t oSpatialTendons, oSpatialParams, oFixedTendons, oFixedParams;
@@ -264,17 +281,19 @@ PXG_TEST(newArticulations)
 
     // ---- the articulation table ----
     //
-    // TEN articulations, so the dispatch is TWO blocks of 8 virtual warps and the
+    // ELEVEN articulations, so the dispatch is TWO blocks of 8 virtual warps and the
     // block base in `groupId.x * NA_WARPS_PER_BLOCK` is load-bearing.  With a
     // single block that term is always zero and a wrong warps-per-block constant
-    // is invisible; the two interesting articulations therefore sit at warp
-    // indices 8 and 9, i.e. in the SECOND block.
+    // is invisible; the interesting articulations therefore sit at warp
+    // indices 8 to 10, i.e. in the SECOND block.
     //
     // Warps 0-7 are minimal fillers (one link, one dof, no tendons, NO dirty
     // flags) which also cover the all-clean dof path: every one of the five dof
     // arrays takes its else-branch.
-    const uint32_t NB_ARTI = 10;
+    const uint32_t NB_ARTI = 11;
     std::vector<ArtiSpec> specs(NB_ARTI);
+    const uint8_t FIX_BASE = uint8_t(PxArticulationFlag::eFIX_BASE);
+    const uint8_t NOT_FIX_BASE = uint8_t(~FIX_BASE);
     for (uint32_t i = 0; i < 8; ++i)
     {
         ArtiSpec& f = specs[i];
@@ -284,6 +303,7 @@ PXG_TEST(newArticulations)
         f.linkStart = i; f.dofStart = 21; f.spatialStart = 3; f.fixedStart = 3;
         f.mimicStart = 6; f.pathStart = 8 + i % 4;
         f.dirtyFlags = 0;
+        f.flags = (i & 1u) ? FIX_BASE : NOT_FIX_BASE;
     }
     {
         ArtiSpec& a = specs[8];
@@ -306,6 +326,7 @@ PXG_TEST(newArticulations)
                        uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_FORCES) |
                        uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_POS) |
                        uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_EXT_ACCEL);
+        a.flags = 0xFF;   // eFIX_BASE among others
 
         ArtiSpec& b = specs[9];
         b.poolIndex = 1; b.nbLinks = 2; b.numDofs = 2;
@@ -315,6 +336,18 @@ PXG_TEST(newArticulations)
         b.dirtyFlags = uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_VELOCITIES) |
                        uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_POS) |
                        uint32_t(Dy::ArticulationDirtyFlag::eDIRTY_JOINT_TARGET_VEL);
+        b.flags = NOT_FIX_BASE;
+
+        // more than 255 dofs, no dirty flag: all five zero-fills at full width.
+        // The kernel never relates the dof count to the link count, so one link
+        // is enough.
+        ArtiSpec& c = specs[10];
+        c.poolIndex = 13; c.nbLinks = 1; c.numDofs = 300;
+        c.nbSpatial = 0; c.nbFixed = 0; c.numMimic = 0; c.numPathToRoots = 1;
+        c.linkStart = 7; c.dofStart = 21; c.spatialStart = 3; c.fixedStart = 3;
+        c.mimicStart = 6; c.pathStart = 8;
+        c.dirtyFlags = 0;
+        c.flags = NOT_FIX_BASE;
     }
 
     // A's tendon element counts
@@ -387,7 +420,7 @@ PXG_TEST(newArticulations)
     patternFill(pMimic, 17); patternFill(pPathToRoot, 18);
 
     // A consumes dofData[0..14] (3 dirty arrays x 5 dofs), B dofData[15..20]
-    // (3 x 2); the fillers are entirely clean and read none.
+    // (3 x 2); the fillers and C are entirely clean and read none.
     std::vector<float> dofData(24);
     for (size_t i = 0; i < dofData.size(); ++i)
         dofData[i] = 100.0f + float(i) * 0.5f;
@@ -405,7 +438,7 @@ PXG_TEST(newArticulations)
     PxgDevicePtr dTJointFixed = 0, dTJointCoeff = 0, dTJointRemap = 0;
     PxgDevicePtr dMimic = 0, dPathToRoot = 0;
 
-    const uint32_t POOL_SLOTS = 13;  // slots 0, 2 and 12 stay poisoned
+    const uint32_t POOL_SLOTS = 15;  // slots 0, 2, 12 and 14 stay poisoned
     shim.memAlloc(&dAr, ar.host.size());
     shim.memAlloc(&dPool, POOL_SLOTS * sizeof(PxgArticulation));
     shim.memAlloc(&dSleep, POOL_SLOTS * sizeof(PxgSolverBodySleepData));
@@ -453,6 +486,7 @@ PXG_TEST(newArticulations)
         rec.data.numFixedTendons = PxU16(s.nbFixed);
         rec.data.numMimicJoints = PxU16(s.numMimic);
         rec.data.numPathToRoots = s.numPathToRoots;
+        rec.data.flags = s.flags;
         rec.links = reinterpret_cast<PxgArticulationLink*>(dAr + s.oLinks);
         rec.linkWakeCounters = reinterpret_cast<PxReal*>(dAr + s.oWake);
         rec.linkProps = reinterpret_cast<PxgArticulationLinkProp*>(dAr + s.oProps);
@@ -654,7 +688,18 @@ PXG_TEST(newArticulations)
     auto checkLinkArrays = [&](const char* tag, const ArtiSpec& s) {
         char nm[96];
         auto n = [&](const char* f) { std::snprintf(nm, sizeof(nm), "%s.%s", tag, f); return nm; };
-        copied(n("links"), s.oLinks, pLinks, 80u * s.linkStart, 80u * s.nbLinks);
+        {
+            // the staged records; clearRootVelocity then zeroes the xyz of both
+            // velocities of link 0 of a fixed base and keeps the .w halves
+            std::vector<uint8_t> want(pLinks.begin() + 80u * s.linkStart,
+                                      pLinks.begin() + 80u * (s.linkStart + s.nbLinks));
+            if (s.flags & FIX_BASE)
+            {
+                std::memset(&want[offsetof(PxgArticulationLink, initialAngVel)], 0, 12);
+                std::memset(&want[offsetof(PxgArticulationLink, initialLinVel)], 0, 12);
+            }
+            region(n("links"), s.oLinks, want.data(), want.size());
+        }
         guardIntact(n("links"), s.oLinks, 80u * s.nbLinks);
         copied(n("wakeCounters"), s.oWake, pWake, 4u * s.linkStart, 4u * s.nbLinks);
         guardIntact(n("wakeCounters"), s.oWake, 4u * s.nbLinks);
@@ -765,7 +810,7 @@ PXG_TEST(newArticulations)
             }
     }
 
-    // ---- the sleep-data pool: zeroed at both slots, poison elsewhere ----
+    // ---- the sleep-data pool: zeroed at every filled slot, poison elsewhere ----
     for (uint32_t slot = 0; slot < POOL_SLOTS; ++slot)
     {
         const uint8_t w = ownerOfSlot[slot] >= 0 ? 0x00 : 0xAB;
@@ -782,8 +827,87 @@ PXG_TEST(newArticulations)
 
     PXG_CHECK_MSG(bad == 0, "%zu region(s) wrong", bad);
     std::printf("  newArticulationsLaunch: %u articulations over %u blocks, pool slots "
-                "3 and 1 in block 1, 1 spatial + 1 fixed tendon, disjoint dirty flags "
-                "-- all regions exact\n", NB_ARTI, numBlocks);
+                "3, 1 and 13 in block 1, 1 spatial + 1 fixed tendon, disjoint dirty flags, "
+                "300 clean dofs, fixed bases -- all regions exact\n", NB_ARTI, numBlocks);
+}
+
+// ---------------------------------------------------------------------------
+// markArticulationSlotsEmptyLaunch (updateBodiesAndShapes.cu, 5.13): thread i of the
+// grid writes 0xFFFFFFFF to data.index of the record in slots[i], for i < nbSlots.
+// 300 slots need two blocks of 256, so the block base of the thread index is
+// load-bearing: without it slots 256..299 stay unmarked.  The slots are a permutation,
+// so marking record i instead of record slots[i] shows; the list continues past nbSlots
+// with slots that must stay.  Everything but the marked words is compared as well.
+// ---------------------------------------------------------------------------
+PXG_TEST(markArticulationSlotsEmpty)
+{
+    using namespace physx;
+
+    PxgSlangComputeDevice* dev = testDevice();
+    const PxgKernelDef manifest[] = {
+        { "markArticulationSlotsEmptyBda.spv", "markArticulationSlotsEmptyLaunch", 24u, 0 },
+    };
+    PxgCudaShim shim(dev, manifest, 1, &newArtiLoader);
+
+    const uint32_t POOL_SLOTS = 701;   // prime, so i -> (7 * i + 3) % 701 is a permutation
+    const uint32_t LIST = 512;         // both blocks' threads have a readable entry
+    std::vector<uint32_t> slots(LIST);
+    for (uint32_t i = 0; i < LIST; ++i)
+        slots[i] = (7u * i + 3u) % POOL_SLOTS;
+
+    std::vector<uint8_t> pool(POOL_SLOTS * sizeof(PxgArticulation));
+    patternFill(pool, 21);
+    for (uint32_t s = 0; s < POOL_SLOTS; ++s)
+        std::memcpy(&pool[s * sizeof(PxgArticulation) + offsetof(PxgArticulationData, index)], &s, 4);
+
+    PxgDevicePtr dPool = 0, dSlots = 0;
+    shim.memAlloc(&dPool, pool.size());
+    shim.memAlloc(&dSlots, slots.size() * 4);
+    if (!dPool || !dSlots)
+    {
+        std::printf("  NOTE: no BDA -> skip\n");
+        return;
+    }
+    shim.memcpyHtoD(dSlots, slots.data(), slots.size() * 4);
+
+    const uint32_t counts[] = { 1u, 256u, 300u };
+    for (uint32_t nbSlots : counts)
+    {
+        shim.memcpyHtoD(dPool, pool.data(), pool.size());
+
+        // the engine's grid (PxgSimulationCore::markRemovedArticulationSlotsEmpty)
+        const uint32_t blockDim = PxgSimulationCoreKernelBlockDim::MARK_ARTICULATION_SLOTS_EMPTY;
+        const uint32_t numBlocks = (nbSlots + blockDim - 1u) / blockDim;
+        struct Params
+        {
+            uint64_t articulations, slots;
+            uint32_t nbSlots, pad0;
+        } prm = { uint64_t(dPool), uint64_t(dSlots), nbSlots, 0u };
+        static_assert(sizeof(Params) == 24, "abi blob");
+        PXG_CHECK_MSG(shim.launchKernel(0, numBlocks, 1, 1, &prm, sizeof(prm)) == PxgResult::Success,
+                      "launch markArticulationSlotsEmptyLaunch");
+        shim.streamSynchronize();
+
+        std::vector<uint8_t> want = pool;
+        for (uint32_t i = 0; i < nbSlots; ++i)
+            std::memset(&want[slots[i] * sizeof(PxgArticulation) + offsetof(PxgArticulationData, index)],
+                        0xFF, 4);
+
+        std::vector<uint8_t> got(pool.size(), 0);
+        shim.memcpyDtoH(got.data(), dPool, got.size());
+        size_t bad = 0;
+        for (size_t i = 0; i < got.size(); ++i)
+            if (got[i] != want[i])
+            {
+                if (bad < 12)
+                    std::printf("  nbSlots %u: slot %zu byte %zu: got 0x%02X want 0x%02X\n", nbSlots,
+                                i / sizeof(PxgArticulation), i % sizeof(PxgArticulation), got[i], want[i]);
+                ++bad;
+            }
+        PXG_CHECK_MSG(bad == 0, "nbSlots %u: %zu byte(s) wrong", nbSlots, bad);
+    }
+    shim.memFree(dPool);
+    shim.memFree(dSlots);
 }
 
 } // namespace

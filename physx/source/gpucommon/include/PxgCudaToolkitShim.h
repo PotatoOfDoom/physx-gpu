@@ -95,6 +95,7 @@ typedef int CUresult;
 #define CUDA_ERROR_INVALID_VALUE    1
 #define CUDA_ERROR_OUT_OF_MEMORY    2
 #define CUDA_ERROR_NOT_READY        600
+#define CUDA_ERROR_NOT_SUPPORTED    801
 #endif
 
 // --- CUDA array / texture-object API (used by PxgGeometryManager for SDF and
@@ -167,6 +168,12 @@ extern "C" {
 // priority for streamCreateWithPriority.  The Vulkan backend has a single compute
 // queue with no priority tiers; the shim reports a degenerate [0,0] range.
 CUresult cuCtxGetStreamPriorityRange(int* leastPriority, int* greatestPriority);
+
+// The broadphase sizes the performIncrementalSAP grid to the blocks that can be resident
+// at the same time (5.13).  Vulkan has no such query; the shim reports
+// CUDA_ERROR_NOT_SUPPORTED, on which the engine keeps its default grid.
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, CUfunction func, int blockSize,
+                                                     size_t dynamicSMemSize);
 
 // Raw memcpy / stream-query entry points a few modules call outside the context
 // surface.  The shim routes memcpys through the live PxCudaContext (registered by

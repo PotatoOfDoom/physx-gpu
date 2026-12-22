@@ -172,8 +172,10 @@ static const uint8_t kGravityForces[] = { 4, 8, 8, 4, 8, 12 };
 //   PxArticulationGPUIndex*, PxU32 maxDofs, const PxgArticulation*) -- P8.115;
 //   5.12 dropped the rootMotion bool (same pad, nothing moves)
 static const uint8_t kCentrifugal[] = { 4, 8, 8, 4, 8 };
-// P8.117: artiUpdateKinematic -- six pointers, u32, pointer, pointer, u32, bool
-static const uint8_t kUpdateKin[] = { 8, 8, 8, 8, 8, 8, 4, 8, 8, 4, 1 };
+// P8.117: artiUpdateKinematic -- six pointers, u32, pointer, pointer, u32, u32, bool.
+//   5.13 replaced the PxgArticulationCoreDesc* @0 by the PxgArticulation* itself and
+//   inserted nbSlots @76 before the bool.
+static const uint8_t kUpdateKin[] = { 8, 8, 8, 8, 8, 8, 4, 8, 8, 4, 4, 1 };
 // P8.118: the direct-API get/set family -- three pointers plus one to three u32
 static const uint8_t kGetSet6[] = { 8, 8, 8, 4, 4, 4 };
 static const uint8_t kGetSet5[] = { 8, 8, 8, 4, 4 };
@@ -298,22 +300,27 @@ static const uint8_t kFourPtrU32[] = { 8, 8, 8, 8, 4 };
 
 // updateTransformAndBoundArray.cu mergeTransformCacheAndBoundArrayChanges(
 //   PxBounds3* deviceBounds, PxsCachedTransform* deviceTransforms,
-//   PxgUpdateActorDataDesc* updateActorDesc,
 //   const PxBounds3* boundsArray, const PxsCachedTransform* transformsArray,
-//   const PxgBoundTransformUpdate* changes, const PxU32 numChanges)
-// packed by PxgSimulationController::mergeBoundsAndTransformsChanges -> pointers
-// @0..@40, the PxU32 @48 = 52, rounded to the 8-alignment = a 56-byte blob.
-// 5.12 inserted updateActorDesc (a device pointer) as argument #2 (5.6.1:
-// {8,8,8,8,8,4} = 48 bytes, P9.95).
-// A dedicated array, not a shared one: no other kernel has this list.
+//   const PxU32 numTransforms, const PxgBoundTransformUpdate* changes,
+//   const PxU32 numChanges, const PxgShapeSim* shapeSims, const PxgBodySim* bodySims,
+//   const PxgArticulation* articulations, const PxgShape* shapes)
+// packed by PxgSimulationController::mergeBoundsAndTransformsChanges -> four pointers
+// @0..@24, PxU32 @32, pointer @40, PxU32 @48, four pointers @56..@80 = 88 bytes
+// (5.12: {8,8,8,8,8,8,4} = 56).
 // hostPtrMask 0, for CUDA parity: the three host arrays are pinned and arrive
-// ALREADY translated by getMappedDevicePtr (:730-737 -> memHostGetDevicePointer
+// ALREADY translated by getMappedDevicePtr (-> memHostGetDevicePointer
 // -> PxgCudaShim::hostGetDevicePointer).  A mask bit would translate the device
 // address a second time; where that address is not a host pointer the lookup
 // yields 0 and translateHostPtrs refuses the launch.  (On llvmpipe a pinned
 // allocation's device address equals its CPU address, so a mask would be inert
 // there -- no test in this tree can observe it either way.)
-static const uint8_t kMergeTcBound[] = { 8, 8, 8, 8, 8, 8, 4 };
+static const uint8_t kMergeTcBound[] = { 8, 8, 8, 8, 4, 8, 4, 8, 8, 8, 8 };
+
+// updateTransformAndBoundArray.cu mergeChangedAABBMgrHandlesLaunch(
+//   const PxU32* updated, PxU32 nbUpdated, const PxU32* groups, PxU32 nbGroups,
+//   PxU32* changedAABBMgrHandles, PxU32 nbChangedAABBMgrHandleWords) -> 48 bytes
+// (5.12: one PxgUpdateActorDataDesc*).
+static const uint8_t kMergeAabbHandles[] = { 8, 4, 8, 4, 8, 4 };
 
 // gpusimulationcontroller updateBodiesAndShapes.cu:
 //   updateShapesLaunch(const PxgNewShapeSim*, PxgShapeSim*, PxU32 nbNewShapes)
@@ -1874,11 +1881,10 @@ static const PxgKernelAbiRow kRows[] = {
     //
     // updateBodiesLaunchDirectAPI takes the same single PxgNewBodiesDesc* as
     // updateBodiesLaunch (PxgSimulationCore.cpp:2349 selects between the two on
-    // getEnableDirectGPUAPI()), and mergeChangedAABBMgrHandlesLaunch the same
-    // single pointer shape as its sibling one line up -- but to a different
-    // descriptor, PxgUpdateActorDataDesc (ScPipeline.cpp:355).
+    // getEnableDirectGPUAPI()); mergeChangedAABBMgrHandlesLaunch takes its buffers
+    // as launch arguments since 5.13.
     { "updateBodiesLaunchDirectAPI", kOnePtr, 1u },
-    { "mergeChangedAABBMgrHandlesLaunch", kOnePtr, 1u },
+    { "mergeChangedAABBMgrHandlesLaunch", kMergeAabbHandles, uint32_t(sizeof(kMergeAabbHandles)) },
     // P9.95 -- the direct-GPU API's between-steps merge of new / re-inserted shapes
     // (PxgSimulationController::mergeBoundsAndTransformsChanges, :725-764); first
     // launched by PXG_SCENE=directapimerge.  hostPtrMask 0 (see kMergeTcBound).
@@ -1899,6 +1905,11 @@ static const PxgKernelAbiRow kRows[] = {
     // getMappedDevicePtr before the launch (PxgSimulationCore.cpp:2376), so
     // neither argument reaches us as a raw pinned-host pointer.  (P8.65)
     { "newArticulationsLaunch", kTwoPtr, uint32_t(sizeof(kTwoPtr)) },
+    // updateBodiesAndShapes.cu (5.13): markArticulationSlotsEmptyLaunch(
+    //     PxgArticulation*, const PxU32* slots, PxU32 nbSlots).  slots is a pinned host
+    // array the engine maps itself (PxgSimulationCore::markRemovedArticulationSlotsEmpty
+    // -> getMappedDeviceConstPtr), so hostPtrMask stays 0.
+    { "markArticulationSlotsEmptyLaunch", kTwoPtrU32, uint32_t(sizeof(kTwoPtrU32)) },
     // updateBodiesAndShapes.cu:559 updateArticulationsLaunch -- the per-frame
     // dirty scatter.  Grid ceil(nbSimUpdates/8) x block (32,8,1)
     // (NEW_ARTICULATION = 256, PxgSimulationCore.cpp:2446-2451).  (P8.124)

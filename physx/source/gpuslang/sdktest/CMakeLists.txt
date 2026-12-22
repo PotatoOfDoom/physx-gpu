@@ -89,6 +89,7 @@ target_include_directories(physx-sdk PUBLIC
     ${PXROOT}/include/vehicle/suspension
     ${PXROOT}/include/vehicle/tire
     ${PXROOT}/include/vehicle/wheel
+    ${PXROOT}/pvdruntime/include
     ${SRC}/common/include/omnipvd
     ${SRC}/common/include/windows
     ${SRC}/common/src

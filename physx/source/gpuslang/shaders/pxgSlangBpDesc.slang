@@ -111,14 +111,16 @@ public struct PxgBroadPhaseDescGpu
     public uint64_t startPointHandles[6];                   // @760
     public uint64_t boxProjectionRanks[3];                  // @808
     public uint64_t incrementalComparisons[3];              // @832
-    public uint64_t incrementalBlockComparisons[3];         // @856
-    public uint64_t aggReportBlock[2];                      // @880
-    public uint64_t actorReportBlock[2];                    // @896
-    public uint     totalIncrementalComparisons[3];         // @912
-    public uint     max_found_lost_pairs;                   // @924
-    public uint     max_found_lost_agg_pairs;               // @928
-    public uint     overflowFlagsWord;                      // @932  bool found_lost_pairs_overflow_flags in byte 0
-    // struct size rounds to 936+pad -> 8-aligned (940 -> 944)
+    public uint64_t incrementalWarpComparisons[3];          // @856  PxU64* (5.13: 64-bit base per 32 projections)
+    public uint64_t incrementalBlockComparisons[3];         // @880  PxU64* (5.12: PxU32*)
+    public uint64_t aggReportBlock[2];                      // @904
+    public uint64_t actorReportBlock[2];                    // @920
+    public uint64_t totalIncrementalComparisons[3];         // @936  PxU64 VALUES (5.12: PxU32)
+    public uint     max_found_lost_pairs;                   // @960
+    public uint     max_found_lost_agg_pairs;               // @964
+    public uint     overflowFlagsWord;                      // @968  bool found_lost_pairs_overflow_flags in byte 0
+    uint pad7;                                              // @972
+    // = 976
 }
 
 // handle helpers (PxgBroadPhaseDesc.h) shared by the bpDesc kernel family

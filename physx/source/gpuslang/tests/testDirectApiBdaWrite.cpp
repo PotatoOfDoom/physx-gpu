@@ -124,9 +124,9 @@ static_assert(sizeof(physx::PxgBodySimVelocities) == SZ_PREV, "PxgBodySimVelocit
 static_assert(offsetof(physx::PxgBodySimVelocities, linearVelocity) == 0, "prev lin");
 static_assert(offsetof(physx::PxgBodySimVelocities, angularVelocity) == 16, "prev ang");
 
-static const uint32_t SZ_DESC = 80u;
+static const uint32_t SZ_DESC = 64u;   // 5.13 dropped mChangedAABBMgrHandles and mBitMapWordCounts
 static const uint32_t D_BODYSIM = 0, D_SHAPES = 8, D_CACHE = 16, D_BOUNDS = 24, D_NODES = 32, D_SHAPEIDX = 40,
-                      D_UPDATED = 48, D_CHANGED = 56, D_WORDS = 64, D_SHAPESIMS = 72;
+                      D_UPDATED = 48, D_SHAPESIMS = 56;
 static_assert(sizeof(physx::PxgUpdateActorDataDesc) == SZ_DESC, "PxgUpdateActorDataDesc");
 static_assert(offsetof(physx::PxgUpdateActorDataDesc, mBodySimBufferDeviceData) == D_BODYSIM, "@0");
 static_assert(offsetof(physx::PxgUpdateActorDataDesc, mShapes) == D_SHAPES, "@8");
@@ -135,9 +135,7 @@ static_assert(offsetof(physx::PxgUpdateActorDataDesc, mBounds) == D_BOUNDS, "@24
 static_assert(offsetof(physx::PxgUpdateActorDataDesc, mRigidNodeIndices) == D_NODES, "@32");
 static_assert(offsetof(physx::PxgUpdateActorDataDesc, mShapeIndices) == D_SHAPEIDX, "@40");
 static_assert(offsetof(physx::PxgUpdateActorDataDesc, mUpdated) == D_UPDATED, "@48");
-static_assert(offsetof(physx::PxgUpdateActorDataDesc, mChangedAABBMgrHandles) == D_CHANGED, "@56");
-static_assert(offsetof(physx::PxgUpdateActorDataDesc, mBitMapWordCounts) == D_WORDS, "@64");
-static_assert(offsetof(physx::PxgUpdateActorDataDesc, mShapeSimsBufferDeviceData) == D_SHAPESIMS, "@72");
+static_assert(offsetof(physx::PxgUpdateActorDataDesc, mShapeSimsBufferDeviceData) == D_SHAPESIMS, "@56");
 
 static_assert(sizeof(physx::PxgShapeSim) == 72, "PxgShapeSim");
 static_assert(offsetof(physx::PxgShapeSim, mLocalBounds) == 28, "mLocalBounds");
@@ -622,7 +620,7 @@ static void oSetPose(Mem& m, const PosePush& p, PoseCoverage* cov)
     }
 }
 
-// the 80-byte update-actor descriptor, 0xEE-filled so the pad word must survive
+// the 64-byte update-actor descriptor (eight pointers, no padding)
 static uint64_t makeDesc(Mem& m, uint64_t pool, uint64_t decoy)
 {
     const uint64_t desc = m.alloc(SZ_DESC, 0xEE);
@@ -634,8 +632,6 @@ static uint64_t makeDesc(Mem& m, uint64_t pool, uint64_t decoy)
     d.mRigidNodeIndices = reinterpret_cast<physx::PxNodeIndex*>(decoy);
     d.mShapeIndices = reinterpret_cast<physx::PxU32*>(decoy);
     d.mUpdated = reinterpret_cast<physx::PxU32*>(decoy);
-    d.mChangedAABBMgrHandles = reinterpret_cast<physx::PxU32*>(decoy);
-    d.mBitMapWordCounts = 0x13572468u;
     d.mShapeSimsBufferDeviceData = reinterpret_cast<const physx::PxgShapeSim*>(decoy);
     return desc;
 }
@@ -886,7 +882,7 @@ namespace
 struct PoseWorld
 {
     uint64_t pool = 0, desc = 0, nodes = 0, shapeIdx = 0, shapeSims = 0, shapes = 0, cache = 0, bounds = 0,
-             updated = 0, changed = 0, blobA = 0, blobB = 0;
+             updated = 0, blobA = 0, blobB = 0;
     uint32_t nbEntries = 0, trapTotal = 0, nbShapeSims = 0;
     std::vector<uint32_t> queried;
     uint32_t zeroSignBody = 0, zeroSignShape = 0, unitScaleShape = 0;
@@ -1115,7 +1111,6 @@ PXG_TEST(directApiRigidSetPose)
     W.cache = m.alloc(32ull * W.nbShapeSims, 0xA5);
     W.bounds = m.alloc(24ull * W.nbShapeSims + 16, 0xA5);
     W.updated = m.alloc(4ull * W.nbShapeSims, 0x5A);
-    W.changed = m.alloc(256, 0x3C);
     W.desc = m.alloc(SZ_DESC, 0xEE);
     {
         physx::PxgUpdateActorDataDesc& d = m.at<physx::PxgUpdateActorDataDesc>(W.desc);
@@ -1126,8 +1121,6 @@ PXG_TEST(directApiRigidSetPose)
         d.mRigidNodeIndices = reinterpret_cast<physx::PxNodeIndex*>(W.nodes);
         d.mShapeIndices = reinterpret_cast<physx::PxU32*>(W.shapeIdx);
         d.mUpdated = reinterpret_cast<physx::PxU32*>(W.updated);
-        d.mChangedAABBMgrHandles = reinterpret_cast<physx::PxU32*>(W.changed);
-        d.mBitMapWordCounts = 0x2468ACE0u;
         d.mShapeSimsBufferDeviceData = reinterpret_cast<const physx::PxgShapeSim*>(W.shapeSims);
     }
     m.upload();

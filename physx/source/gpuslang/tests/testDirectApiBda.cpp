@@ -68,7 +68,10 @@
 #include "PxgBodySim.h"
 #include "PxgConstraintWriteBack.h"
 #include "PxgConstraintIdMap.h"
+#include "BpFiltering.h"           // Bp::FilterGroup::eINVALID
+#include "PxgVulkanKernelAbi.h"    // the launch-ABI row of the handle merge
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -592,92 +595,162 @@ PXG_TEST(directApiRadixCopy2)
 }
 
 // ===========================================================================
-// mergeChangedAABBMgrHandlesLaunch -- the `|=` twin.
+// mergeChangedAABBMgrHandlesLaunch -- the `|=` twin, on the 5.13 launch ABI: the
+// buffers themselves, no descriptor.
 // ===========================================================================
-static void runMergeAabb(uint32_t NB_WORDS, uint32_t grid)
+
+// PxgSimulationCore::mergeChangedAABBMgHandle: {8,4,8,4,8,4}
+struct MergeAabbPush
+{
+    uint64_t updated;
+    uint32_t nbUpdated;
+    uint32_t _pad0;
+    uint64_t groups;
+    uint32_t nbGroups;
+    uint32_t _pad1;
+    uint64_t changedAABBMgrHandles;
+    uint32_t nbChangedAABBMgrHandleWords;
+    uint32_t _pad2;
+};
+static_assert(sizeof(MergeAabbPush) == 48, "mergeChangedAABBMgHandle host pack is 48 bytes");
+static_assert(offsetof(MergeAabbPush, groups) == 16 && offsetof(MergeAabbPush, changedAABBMgrHandles) == 32,
+              "mergeChangedAABBMgHandle host pack offsets");
+
+static const uint32_t FILTER_GROUP_INVALID = 0xffffffffu;
+static_assert(physx::PxU32(physx::Bp::FilterGroup::eINVALID) == FILTER_GROUP_INVALID, "FilterGroup::eINVALID");
+
+// The conditions of the CUDA a discrimination twin leaves out (host only).
+enum MergeAabbTwin : uint32_t { MA_NONE = 0u, MA_NO_FILTER = 1u, MA_NO_NBGROUPS = 2u, MA_NO_NBUPDATED = 4u };
+
+// mergeChangedAABBMgrHandlesLaunch in updateTransformAndBoundArray.cu.  nbWords is the
+// CUDA's nbChangedAABBMgrHandleWords; `changed` can be longer (guard words).
+static std::vector<uint32_t> refMergeAabb(const std::vector<uint32_t>& updated, uint32_t nbUpdated,
+                                          const std::vector<uint32_t>& groups, uint32_t nbGroups,
+                                          std::vector<uint32_t> changed, uint32_t nbWords, uint32_t twin = MA_NONE)
+{
+    const uint32_t gNumElements =
+        (twin & MA_NO_NBUPDATED) ? nbWords * 32u : std::min(nbWords * 32u, nbUpdated);
+    for (uint32_t i = 0; i < gNumElements; i += 32u)
+    {
+        uint32_t word = 0u;   // __ballot_sync(FULL_MASK, updateBit)
+        for (uint32_t lane = 0; lane < 32u; ++lane)
+        {
+            const uint32_t e = i + lane;
+            const bool updateBit = updated[e] && ((twin & MA_NO_NBGROUPS) || e < nbGroups) &&
+                                   ((twin & MA_NO_FILTER) || groups[e] != FILTER_GROUP_INVALID);
+            if (updateBit) word |= 1u << lane;
+        }
+        changed[i / 32u] |= word;   // |=, not =
+    }
+    return changed;
+}
+
+static void runMergeAabb(uint32_t NB_WORDS, uint32_t nbUpdated, uint32_t nbGroups, uint32_t grid)
 {
     PxgSlangComputeDevice* dev = testDevice();
     std::vector<PxgBufferHandle> all;
     auto mk = [&](auto const& vec) { PxgBufferHandle h = createBufferFrom(dev, vec); all.push_back(h); return h; };
 
-    // PxgUpdateActorDataDesc byte layout (PxgSimulationCoreDesc.h:375, 80 B).
-    // These offsets are the ones pxgSlangSimCoreDesc.slang mirrors; the four
-    // this test uses are pinned below, every field in testDirectApiBdaWrite.cpp
-    // (P9.93; the simCoreDescLayout suite never pinned this struct).
-    const uint32_t SZ_UPDATE_ACTOR_DESC = 80u;
-    const uint32_t UAD_UPDATED = 48u, UAD_CHANGED = 56u, UAD_WORDCOUNTS = 64u;
-    static_assert(sizeof(physx::PxgUpdateActorDataDesc) == 80u, "PxgUpdateActorDataDesc size");
-    static_assert(offsetof(physx::PxgUpdateActorDataDesc, mUpdated) == 48u, "UAD_UPDATED");
-    static_assert(offsetof(physx::PxgUpdateActorDataDesc, mChangedAABBMgrHandles) == 56u, "UAD_CHANGED");
-    static_assert(offsetof(physx::PxgUpdateActorDataDesc, mBitMapWordCounts) == 64u, "UAD_WORDCOUNTS");
-    static_assert(offsetof(physx::PxgUpdateActorDataDesc, mShapeSimsBufferDeviceData) == 72u, "UAD_SHAPESIMS");
-
-    std::vector<uint32_t> updated(size_t(NB_WORDS) * 32u, 0u);
-    for (uint32_t i = 0; i < updated.size(); ++i)
+    // Every array is longer than the count the kernel gets, and what lies past the count
+    // is live data (updated, with a valid group), so a missing bound sets a bit.
+    const uint32_t GUARD_WORDS = 8u;
+    const uint32_t nbElements = std::max((NB_WORDS + GUARD_WORDS) * 32u, std::max(nbUpdated, nbGroups));
+    std::vector<uint32_t> updated(nbElements, 0u), groups(nbElements);
+    for (uint32_t i = 0; i < nbElements; ++i)
+    {
         updated[i] = ((i * 7u + 3u) % 5u == 0u) ? (1u + i) : 0u;   // NON-BOOLEAN truthy values
+        // every seventh element has no group (coprime to the updated pattern, so updated
+        // elements without a group exist); the others are eSTATICS, a dynamic group or
+        // the neighbour of eINVALID
+        groups[i] = (i % 7u == 2u) ? FILTER_GROUP_INVALID : (i % 7u == 4u) ? 0u : (i % 7u == 5u) ? 0xfffffffeu : 1u + i;
+    }
 
     // The CPU-side words already carry bits the direct-API side does not know
     // about.  THIS is what `|=` protects and `=` would destroy, and the check
     // below fails loudly for a port that wrote `=`.
-    std::vector<uint32_t> changedInit(NB_WORDS);
-    for (uint32_t w = 0; w < NB_WORDS; ++w)
+    std::vector<uint32_t> changedInit(NB_WORDS + GUARD_WORDS);
+    for (uint32_t w = 0; w < changedInit.size(); ++w)
         changedInit[w] = (w % 3u == 0u) ? 0x0000000Fu : (w % 3u == 1u) ? 0x80000000u : 0xA5A5A5A5u;
 
-    std::vector<uint8_t> desc(SZ_UPDATE_ACTOR_DESC, 0u);
+    const std::vector<uint32_t> ref = refMergeAabb(updated, nbUpdated, groups, nbGroups, changedInit, NB_WORDS);
+    // the data must be able to see each condition that applies to this launch
+    const uint32_t nbLive = std::min(NB_WORDS * 32u, nbUpdated);
+    if (nbGroups >= 32u)
+        PXG_CHECK_MSG(refMergeAabb(updated, nbUpdated, groups, nbGroups, changedInit, NB_WORDS, MA_NO_FILTER) != ref,
+                      "no updated element without a filter group");
+    if (nbGroups < nbLive)
+        PXG_CHECK_MSG(refMergeAabb(updated, nbUpdated, groups, nbGroups, changedInit, NB_WORDS, MA_NO_NBGROUPS) != ref,
+                      "no updated element past nbGroups");
+    if (nbUpdated < std::min(NB_WORDS * 32u, nbGroups))
+        PXG_CHECK_MSG(refMergeAabb(updated, nbUpdated, groups, nbGroups, changedInit, NB_WORDS, MA_NO_NBUPDATED) != ref,
+                      "no updated element past nbUpdated");
+
     PxgBufferHandle bUpdated = mk(updated);
     if (!addrOf(dev, bUpdated)) { std::printf("  NOTE: no BDA -> skip\n"); for (PxgBufferHandle h : all) dev->destroyBuffer(h); return; }
+    PxgBufferHandle bGroups = mk(groups);
     PxgBufferHandle bChanged = mk(changedInit);
-    putU64(desc, UAD_UPDATED, addrOf(dev, bUpdated));
-    putU64(desc, UAD_CHANGED, addrOf(dev, bChanged));
-    putU32(desc, UAD_WORDCOUNTS, NB_WORDS);
-    PxgBufferHandle bDesc = mk(desc);
 
-    struct MergePush { uint64_t updateActorDesc; };
-    MergePush p{ addrOf(dev, bDesc) };
+    MergeAabbPush p = {};
+    p.updated = addrOf(dev, bUpdated);
+    p.nbUpdated = nbUpdated;
+    p.groups = addrOf(dev, bGroups);
+    p.nbGroups = nbGroups;
+    p.changedAABBMgrHandles = addrOf(dev, bChanged);
+    p.nbChangedAABBMgrHandleWords = NB_WORDS;
     {
         // the engine's grid (PxgSimulationCore.cpp): UPDATE_AABBMGR_HANDLES = 64
-        Kernel k("updateBounds.spv", "mergeChangedAABBMgrHandlesLaunch", {}, sizeof(MergePush));
+        Kernel k("updateBounds.spv", "mergeChangedAABBMgrHandlesLaunch", {}, sizeof(MergeAabbPush));
         k.dispatch(grid, {}, p);
     }
     dev->flush();
 
-    const std::vector<uint32_t> got = downloadBuffer<uint32_t>(dev, bChanged, NB_WORDS);
+    const std::vector<uint32_t> got = downloadBuffer<uint32_t>(dev, bChanged, changedInit.size());
     for (PxgBufferHandle h : all) dev->destroyBuffer(h);
 
-    // reference, from updateTransformAndBoundArray.cu:217
-    std::vector<uint32_t> ref = changedInit;
-    for (uint32_t w = 0; w < NB_WORDS; ++w)
-    {
-        uint32_t word = 0u;
-        for (uint32_t lane = 0; lane < 32u; ++lane)
-            if (updated[w * 32u + lane] != 0u) word |= (1u << lane);   // __ballot_sync
-        ref[w] |= word;                                                 // |=, not =
-    }
-
-    for (uint32_t w = 0; w < NB_WORDS; ++w)
-        PXG_CHECK_MSG(got[w] == ref[w], "changed word %u of %u (grid %u): got 0x%08x, expected 0x%08x", w, NB_WORDS, grid, got[w], ref[w]);
+    // the guard words past NB_WORDS are compared as well
+    for (uint32_t w = 0; w < got.size(); ++w)
+        PXG_CHECK_MSG(got[w] == ref[w],
+                      "changed word %u of %u (nbUpdated %u, nbGroups %u, grid %u): got 0x%08x, expected 0x%08x", w,
+                      NB_WORDS, nbUpdated, nbGroups, grid, got[w], ref[w]);
 
     // The pre-existing CPU-side bits must all have survived.  A port that wrote
     // `=` passes the ballot comparison above only if this scene happened to set
     // every one of them too -- so assert it directly.
-    for (uint32_t w = 0; w < NB_WORDS; ++w)
+    for (uint32_t w = 0; w < got.size(); ++w)
         PXG_CHECK_MSG((got[w] & changedInit[w]) == changedInit[w],
                       "word %u dropped CPU-side bits: 0x%08x & 0x%08x", w, got[w], changedInit[w]);
     // ...and the merge must have ADDED something, or "survived" is vacuous.
-    bool added = false;
-    for (uint32_t w = 0; w < NB_WORDS; ++w) added = added || (got[w] != changedInit[w]);
-    PXG_CHECK_MSG(added, "the merge changed nothing -- the ballot never contributed a bit");
+    if (nbGroups != 0u)
+        PXG_CHECK_MSG(got != changedInit, "the merge changed nothing -- the ballot never contributed a bit");
 }
 
 // The kernel is the CUDA's 256-thread block, 8 warps of one word each per pass, grid-
 // strided over words: 3 words (one partial pass at the engine's grid of 64), 9 words at one
 // group (two passes, the second of one word), and 1100 words at the engine's grid (512
-// words per pass, a partial third pass of 76).
+// words per pass, a partial third pass of 76).  Elements without a filter group are in
+// every launch.  Then the 5.13 bounds, each on its own.
 PXG_TEST(directApiMergeAabb)
 {
-    runMergeAabb(3u, 64u);
-    runMergeAabb(9u, 1u);
-    runMergeAabb(1100u, 64u);
+    const physx::gpuslang::PxgKernelAbiRow* row =
+        physx::gpuslang::pxgFindKernelAbi("mergeChangedAABBMgrHandlesLaunch");
+    const uint32_t rowPush = row ? physx::gpuslang::pxgKernelAbiPushSize(*row) : 0u;
+    PXG_CHECK_MSG(row != nullptr && row->argCount == 6u && rowPush == sizeof(MergeAabbPush),
+                  "launch-ABI row {8,4,8,4,8,4} -> 48-byte blob (got %u args, %u bytes)", row ? row->argCount : 0u,
+                  rowPush);
+
+    runMergeAabb(3u, 3u * 32u, 3u * 32u, 64u);
+    runMergeAabb(9u, 9u * 32u, 9u * 32u, 1u);
+    runMergeAabb(1100u, 1100u * 32u, 1100u * 32u, 64u);
+    // nbGroups shorter than the elements: it ends inside word 3, words 4..8 get no bit
+    runMergeAabb(9u, 9u * 32u, 100u, 64u);
+    runMergeAabb(9u, 9u * 32u, 100u, 1u);
+    // no groups at all: nothing is marked
+    runMergeAabb(9u, 9u * 32u, 0u, 64u);
+    // nbUpdated shorter than the words: words 5..8 stay as they are
+    runMergeAabb(9u, 5u * 32u, 9u * 32u, 64u);
+    runMergeAabb(20u, 9u * 32u, 20u * 32u, 1u);
+    // nbUpdated and nbGroups longer than the words: the guard words stay as they are
+    runMergeAabb(3u, 11u * 32u, 11u * 32u, 64u);
 }
 
 // ===========================================================================

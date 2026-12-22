@@ -838,8 +838,8 @@ void siDfsTest(uint3 groupThreadId : SV_GroupThreadID)
 //      P8.99c kernel; the extern's comment claiming this kernel resets
 //      reference counts is stale, the body does not.
 //   4. mStateDirty = eVEL_DIRTY ALWAYS (for every live thread)
-//   5. the root static solve under !fixBase && doStatic: parentDeltaV =
-//      M * -rootDeferredZ (the 7-column inverse articulated inertia),
+//   5. the root under !fixBase, its static solve only with doStatic (5.13; 5.12
+//      had both under doStatic): parentDeltaV = M * -rootDeferredZ (the 7-column inverse articulated inertia),
 //      rootVel = link0.mMotionVelocity + parentDeltaV, storeParentDeltaV
 //      captured BEFORE the static solve mutates parentDeltaV,
 //      constraintCounts0 = link0.mNbStaticJoints
@@ -968,16 +968,20 @@ void artiSolveInternalConstraintsTGS1T(uint3 groupThreadId : SV_GroupThreadID,
     const uint64_t responses = sharedDesc[0].iter_artiResponse;
 
     // the root static solve (:1643-1660)
+    if (!fixBase)
+    {
+        const AbSpatialMatrix m =
+            asmLoadSpatialMatrix(artiBlock, PXG_AB_mInvSpatialArticulatedInertia, lane);
+
+        // 5.13: the root deltaV is needed whether or not the static constraints are solved
+        parentDeltaV = asmMulVec(m, asmSVec(-rootDeferredZ.top, -rootDeferredZ.bottom));
+        storeParentDeltaV = parentDeltaV;   // captured BEFORE the solve mutates parentDeltaV
+    }
     if (!fixBase && doStatic)
     {
         const uint constraintCounts0 = abU32(linkBase, PXG_AB_LINK_mNbStaticJoints, lane);
-        const AbSpatialMatrix m =
-            asmLoadSpatialMatrix(artiBlock, PXG_AB_mInvSpatialArticulatedInertia, lane);
         const AbSpatialVector motionVelocity0 = svLoadSV(linkBase, PXG_AB_LINK_mMotionVelocity, lane);
-
-        parentDeltaV = asmMulVec(m, asmSVec(-rootDeferredZ.top, -rootDeferredZ.bottom));
         AbSpatialVector rootVel = asmSVecAdd(motionVelocity0, parentDeltaV);
-        storeParentDeltaV = parentDeltaV;   // captured BEFORE the solve mutates parentDeltaV
 
         siSolveStaticConstraintsTGS(linkBase, batches,
                                     contactHeaders, frictionHeaders,
@@ -1770,16 +1774,20 @@ void artiSolveInternalConstraints1T(uint3 groupThreadId : SV_GroupThreadID,
     const uint64_t responses = sharedDesc[0].iter_artiResponse;
 
     // the root static solve (:1643-1660)
+    if (!fixBase)
+    {
+        const AbSpatialMatrix m =
+            asmLoadSpatialMatrix(artiBlock, PXG_AB_mInvSpatialArticulatedInertia, lane);
+
+        // 5.13: the root deltaV is needed whether or not the static constraints are solved
+        parentDeltaV = asmMulVec(m, asmSVec(-rootDeferredZ.top, -rootDeferredZ.bottom));
+        storeParentDeltaV = parentDeltaV;   // captured BEFORE the solve mutates parentDeltaV
+    }
     if (!fixBase && doStatic)
     {
         const uint constraintCounts0 = abU32(linkBase, PXG_AB_LINK_mNbStaticJoints, lane);
-        const AbSpatialMatrix m =
-            asmLoadSpatialMatrix(artiBlock, PXG_AB_mInvSpatialArticulatedInertia, lane);
         const AbSpatialVector motionVelocity0 = svLoadSV(linkBase, PXG_AB_LINK_mMotionVelocity, lane);
-
-        parentDeltaV = asmMulVec(m, asmSVec(-rootDeferredZ.top, -rootDeferredZ.bottom));
         AbSpatialVector rootVel = asmSVecAdd(motionVelocity0, parentDeltaV);
-        storeParentDeltaV = parentDeltaV;   // captured BEFORE the solve mutates parentDeltaV
 
         siSolveStaticConstraintsPgs(linkBase, batches,
                                     contactHeaders, frictionHeaders,

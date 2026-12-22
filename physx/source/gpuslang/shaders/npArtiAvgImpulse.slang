@@ -407,10 +407,10 @@ public void aiAverageAndPropagate(uint64_t isSlabDirty, uint64_t impulses, uint6
 //     the internal-count branch — scale is always the caller's.
 //  3. The walk goes word HIGHEST-first (j = wordSize-1 down) and bit
 //     HIGHEST-first within a word (deepest link first).
-//  4. **`break` at the common node exits only the CURRENT word's loop** —
-//     lower words keep processing (the engine's own spelling; with the
-//     common node in word 1, path bits in word 0 — its ancestors — are
-//     still propagated).  Transcribed as-is; the fixture pins it.
+//  4. Reaching the common node ends the WHOLE walk: lower words contain only
+//     ancestors of the common node.  (Until 5.12 the engine's `break` ended
+//     only the current word's loop, so with the common node in word 1 the path
+//     bits in word 0 were still propagated; 5.13 fixed it.)  The fixture pins it.
 //  5. The bit clear is `word &= ~(uint64_t(1) << bitIndex)` — the 64-bit
 //     LHS expression, never the 32-bit `1uL` literal (the P8.99b lesson).
 //  6. mSolverSpatialImpulse books += Z with NO −ZInternalConstraint (unlike
@@ -464,7 +464,8 @@ public void aiAverageAndPropagate2(uint64_t isSlabDirty, uint64_t impulses, uint
     }
 
     // trap 3: words from the top, bits highest-first
-    for (int j = int(wordSize) - 1; j >= 0; --j)
+    bool reachedCommonNode = false;
+    for (int j = int(wordSize) - 1; j >= 0 && !reachedCommonNode; --j)
     {
         const uint bitOffset = uint(j) * 64u;
         uint64_t word = (Ptr<uint64_t>(pathToRootPerPartition
@@ -477,7 +478,10 @@ public void aiAverageAndPropagate2(uint64_t isSlabDirty, uint64_t impulses, uint
                 const uint index = bitIndex + bitOffset;
 
                 if (index == commonNode)
-                    break;   // trap 4: only THIS word's loop ends
+                {
+                    reachedCommonNode = true;   // trap 4: the whole walk ends
+                    break;
+                }
 
                 word &= ~(uint64_t(1) << bitIndex);   // trap 5
 
@@ -776,13 +780,16 @@ void artiApplyTgsSubstepForces(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (globalThreadIndex >= nbArticulations)
         return;
 
+    const uint64_t artiBlock = artiPtrField(d, PXG_ARTI_CORE_ARTICULATION_BLOCKS)
+                             + uint64_t(globalWarpIndex) * PXG_AB_BLOCK_SIZE;
+    // 5.13: the record is the BLOCK's mArticulationIndex, not the thread index -- the two
+    // differ as soon as an articulation sleeps or was removed.
+    const uint articulationIndex = abU32(artiBlock, PXG_AB_mArticulationIndex, lane);
     const uint64_t record = artiPtrField(d, PXG_ARTI_CORE_ARTICULATIONS)
-                          + uint64_t(globalThreadIndex) * PXG_ARTI_STRIDE;
+                          + uint64_t(articulationIndex) * PXG_ARTI_STRIDE;
     const uint64_t zExt = artiPtrField(record, PXG_ARTI_ZA_FORCES);
     const uint64_t jointForces = artiPtrField(record, PXG_ARTI_JOINT_FORCE);
 
-    const uint64_t artiBlock = artiPtrField(d, PXG_ARTI_CORE_ARTICULATION_BLOCKS)
-                             + uint64_t(globalWarpIndex) * PXG_AB_BLOCK_SIZE;
     const uint64_t linkBase = artiPtrField(d, PXG_ARTI_CORE_LINK_BLOCKS)
                             + uint64_t(globalWarpIndex) * uint64_t(maxLinks) * PXG_AB_LINK_SIZE;
     const uint64_t dofBase = artiPtrField(d, PXG_ARTI_CORE_DOF_BLOCKS)

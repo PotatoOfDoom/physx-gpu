@@ -347,7 +347,7 @@ static void refComputeAndEnforceJointPositions(physx::PxgArticulationBlockLinkDa
     {
         physx::PxgArticulationBlockLinkData& link = lk[linkID];
         const uint8_t jointType = link.mJointType[lane];
-        const uint8_t jointOffset = uint8_t(link.mJointOffset[lane]); // :2463, the PxU8 local
+        const PxU32 jointOffset = link.mJointOffset[lane];   // 5.13: a PxU32 (a PxU8 up to 5.12)
         physx::PxgArticulationBlockDofData* dof = &df[jointOffset];
         if (jointType == J_REVOLUTE)
         {
@@ -944,11 +944,10 @@ static void a1Run(PxgCudaShim& shim, bool integrate, bool extEvery = false)
 //    (PxgSimulationController.cpp:922 takes the fleet maximum).
 //
 //  a1RunWideDofs: one articulation of 88 links and 259 dofs, so a joint offset
-//    exceeds 255.  computeAndEnforceJointPositions reads that offset through a PxU8
-//    local (forwardDynamic2.cu:2463) -- the port reproduces the truncation, upstream
-//    candidate #44 -- and below 256 dofs the truncation is invisible.  Here link 87's
-//    offset is 258, so the truncated read lands on dof 2 and the untruncated one on
-//    dof 258: the two write different dofs, and both are compared.
+//    exceeds 255.  computeAndEnforceJointPositions read that offset through a PxU8
+//    local up to 5.12; 5.13 keeps all 32 bits, and below 256 dofs the two agree.
+//    Here link 87's offset is 258: the full read wraps dof 258, a truncated one
+//    lands on dof 2 and leaves dof 258 at its seed.
 // ---------------------------------------------------------------------------
 static const uint32_t A1S_ARTS = 33;   // two warp slices; slice 1 is the last, so its
 static const uint32_t A1S_WARPS = 2;   // link[1] read has nothing behind it
@@ -1187,7 +1186,7 @@ static void a1RunWideDofs(PxgCudaShim& shim)
             physx::PxgArticulationBlockDofData& D = dfImg[cursor + dd];
             const uint32_t u = (cursor + dd) * 7u;
             // the probe: a revolute position past 2pi, so the WRAP writes it back and the
-            // written dof index is the only thing that separates truncated from not
+            // written dof index is the only thing that separates a truncated offset from the full one
             float jp = (jt == J_REVOLUTE) ? 7.5f : v(10 + (dd % 3u), u);
             D.mJointPositions[lane] = jp;
             D.mJointVelocities[lane] = v(11 + (dd % 3u), u) * 2.0f;
@@ -1302,10 +1301,14 @@ static void a1RunWideDofs(PxgCudaShim& shim)
     cmpW("record jointPositions", wantRecs[0].jointP.data(), gotP.data(), canary.size());
     cmpW("record jointVelocities", wantRecs[0].jointV.data(), gotV.data(), canary.size());
     cmpW("record jointAccelerations", wantRecs[0].jointA.data(), gotA.data(), canary.size());
-    std::printf("[ info ] au1 wide-dofs: %u links, %u dofs, probe offset 258 -> truncated to %u; dof[2] %.6g, "
-                "dof[258] %.6g; max abs %.3g\n", A1W_LINKS, A1W_DOFS, 258u & 0xFFu, double(gotJp[2]),
+    std::printf("[ info ] au1 wide-dofs: %u links, %u dofs, probe offset 258 (low byte %u); dof[2] %.6g, "
+                "dof[258] %.6g (seed 7.5); max abs %.3g\n", A1W_LINKS, A1W_DOFS, 258u & 0xFFu, double(gotJp[2]),
                 double(gotJp[258]), double(maxAbs));
     PXG_CHECK_MSG(bad == 0, "wide-dofs: %zu words differ", bad);
+    // independent of the mirror: 7.5 lies past 2pi, so the probe's OWN dof wraps by 4pi
+    PXG_CHECK_MSG(std::fabs(gotJp[258] - (7.5f - 2.0f * physx::PxTwoPi)) < 1e-5f,
+                  "wide-dofs: dof[258] is %.6g, the joint offset was not read at full width",
+                  double(gotJp[258]));
 
     for (PxgDevicePtr p : { dAb, dLk, dDf, dArts, dDesc, dP, dV, dA }) shim.memFree(p);
 }

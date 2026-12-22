@@ -125,9 +125,12 @@ static V3 applySP(const SPerm& s, V3 v)
 
 // ---- CPU reference: exact transcription of ctEdgeCrossSat -----------------
 struct EdgeRef { float separation; V3 faceNormal; uint32_t feature; bool passed; };
+// `thirdVariant` drops parts of the 5.13 third-vertex test, to prove the fixture sees
+// them: 1 = +axis candidate untested, 2 = -axis candidate untested, 3 = neither tested
+// (5.12), 4 = zero tolerance; 0 = the CUDA.
 static EdgeRef edgeSatRef(const Box& box, uint32_t nbVerts, uint32_t nbEdges,
                           const V3 tri[3], const uint32_t triAdj[3], V3 shapeNormal,
-                          float contactDist, float seedSep, V3 seedFN, uint32_t seedFeat)
+                          float contactDist, float seedSep, V3 seedFN, uint32_t seedFeat, int thirdVariant = 0)
 {
     // per-lane running max (lane L owns indices L, L+32, ...) mirroring the warp
     float laneSep[32]; V3 laneFN[32];
@@ -164,8 +167,14 @@ static EdgeRef edgeSatRef(const Box& box, uint32_t nbVerts, uint32_t nbEdges,
             else
             {
                 const uint32_t L = index % 32u;
-                if (laneSep[L] < o0) { laneSep[L] = o0; laneFN[L] = axis; }
-                if (laneSep[L] < o1) { laneSep[L] = o1; laneFN[L] = neg(axis); }
+                // 5.13: the third vertex may not be closer to the convex than the edge
+                const V3 toThird = sub(tri[(vs + 2u) % 3u], tri[vs]);
+                const float thirdProj = dotX(axis, toThird);
+                const float tol = (thirdVariant == 4) ? 0.0f : 1e-4f * std::sqrt(dotX(toThird, toThird));
+                const bool plusOk = thirdProj >= -tol || thirdVariant == 1 || thirdVariant == 3;
+                const bool minusOk = thirdProj <= tol || thirdVariant == 2 || thirdVariant == 3;
+                if (plusOk && laneSep[L] < o0) { laneSep[L] = o0; laneFN[L] = axis; }
+                if (minusOk && laneSep[L] < o1) { laneSep[L] = o1; laneFN[L] = neg(axis); }
             }
         }
     }
@@ -200,6 +209,8 @@ PXG_TEST(npConvexEdgeSat_edgeCross)
     std::vector<EsIn> in;
     std::vector<EdgeRef> ref;
     std::vector<Box> boxes;
+    // tests whose CUDA result differs from the thirdVariant = v result
+    size_t nThird[5] = { 0, 0, 0, 0, 0 };
 
     auto emit = [&](const Box& box, const V3 tri[3], const uint32_t triAdj[3], V3 shapeNormal,
                     float contactDist, float seedSep, V3 seedFN, uint32_t seedFeat)
@@ -217,6 +228,14 @@ PXG_TEST(npConvexEdgeSat_edgeCross)
         in.push_back(e);
         ref.push_back(edgeSatRef(box, MAX_VERTS, MAX_EDGES, tri, triAdj, shapeNormal,
                                  contactDist, seedSep, seedFN, seedFeat));
+        const EdgeRef r = ref.back();
+        for (int v = 1; v <= 4; ++v)
+        {
+            const EdgeRef w = edgeSatRef(box, MAX_VERTS, MAX_EDGES, tri, triAdj, shapeNormal,
+                                         contactDist, seedSep, seedFN, seedFeat, v);
+            if (std::memcmp(&w.separation, &r.separation, 4) != 0 || w.feature != r.feature ||
+                std::memcmp(&w.faceNormal, &r.faceNormal, sizeof(V3)) != 0) ++nThird[v];
+        }
     };
 
     // family A: box vs an axis-aligned right triangle in a coordinate plane,
@@ -277,6 +296,35 @@ PXG_TEST(npConvexEdgeSat_edgeCross)
         emit(box, tri, triAdj, shapeNormal, contactDist, seedSep, seedFN, seedFeat);
     }
 
+    // family C (5.13): the third-vertex test.  A triangle edge runs just outside the unit
+    // box's edge at x = z = 1, in the plane x + z = const, so its cross with the box's
+    // y edges is the diagonal (1,0,1)/sqrt(2); the third vertex is `drop` closer to the
+    // box along it.  Only that triangle edge is active.  makeBox runs parallel edges
+    // the same way, so the direction of the triangle edge (`flip`) and the signed
+    // permutation decide whether the axis comes out as the +axis or the -axis candidate.
+    // drop = 0.1 rejects the candidate (5.12 committed it), 1e-4 is inside the tolerance
+    // 1e-4 * |toThirdVertex| (about 1.9e-4) and is accepted, 2.4e-4 is just outside, and
+    // -0.25 puts the third vertex behind the edge, the ordinary edge contact.
+    const size_t firstC = in.size();
+    const float drops[4] = { 0.1f, 1.0e-4f, 2.4e-4f, -0.25f };
+    for (uint32_t iter = 0; iter < 48u * 2u * 4u; ++iter)
+    {
+        const SPerm& sp = sps[iter % 48u];
+        const bool flip = ((iter / 48u) & 1u) != 0u;
+        const float drop = drops[iter / 96u];
+        const Box box = makeBox(1.0f, 1.0f, 1.0f);
+        const float r = 0.70710678f;
+        const float g = 0.05f * r, h = (0.05f - drop) * r;
+        V3 a = { 1.5f + g, -0.25f, 0.5f + g }, b = { 0.5f + g, -0.25f, 1.5f + g };
+        if (flip) std::swap(a, b);
+        const V3 baseTri[3] = { a, b, { 1.0f + h, 1.5f, 1.0f + h } };
+        V3 tri[3]; for (int i = 0; i < 3; ++i) tri[i] = applySP(sp, baseTri[i]);
+        // pointing away from the box: the Gauss-map cull keeps three of the four edges
+        const V3 shapeNormal = applySP(sp, V3{ r, 0.0f, r });
+        const uint32_t triAdj[3] = { BOUNDARY, NONCONVEX_FLAG | 3u, NONCONVEX_FLAG | 4u };
+        emit(box, tri, triAdj, shapeNormal, 0.125f, -0.4f, V3{ 1, 0, 0 }, 7u);
+    }
+
     // KNOWN-EQUIVALENT mutants under this exact box-hull fixture regime:
     //  * the Gauss-map cull DIRECTION (shapeNormal.dot(planeN) < 0 vs > 0): a box
     //    has only three edge directions and every direction's edges border both
@@ -329,6 +377,19 @@ PXG_TEST(npConvexEdgeSat_edgeCross)
     PXG_CHECK_MSG(nFail > 20 && nEdgeWin > 20 && nSeedKept > 20,
                   "ctEdgeCrossSat coverage thin (pass=%zu fail=%zu edgeWin=%zu seedKept=%zu)",
                   nPass, nFail, nEdgeWin, nSeedKept);
+
+    // family C: the verdict follows from the CUDA condition alone, per drop
+    size_t badVerdict = 0;
+    for (size_t t = firstC; t < ref.size(); ++t)
+    {
+        const uint32_t d = uint32_t(t - firstC) / 96u;
+        const bool accepted = d == 1u || d == 3u;
+        if (!ref[t].passed || (ref[t].feature == EDGE_FEATURE_IDX) != accepted) ++badVerdict;
+    }
+    PXG_CHECK_MSG(badVerdict == 0, "third-vertex family: %zu unexpected verdicts", badVerdict);
+    PXG_CHECK_MSG(nThird[1] >= 48u && nThird[2] >= 48u && nThird[3] >= 96u && nThird[4] >= 48u,
+                  "third-vertex coverage thin (+axis:%zu -axis:%zu both:%zu zero tolerance:%zu)",
+                  nThird[1], nThird[2], nThird[3], nThird[4]);
 
     for (PxgBufferHandle h : { bV, bP, bEV, bEF, bIn, bOut }) dev->destroyBuffer(h);
 }

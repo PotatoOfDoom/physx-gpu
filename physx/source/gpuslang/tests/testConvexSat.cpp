@@ -32,7 +32,8 @@
 //
 // Suite (ctest filter "convexSat"):
 //   convexSatStages — separated and overlapping boxes, a scaled hull, the tie-break
-//                     between two equally-separating faces, and a degenerate plane.
+//                     between two equally-separating faces, a degenerate plane, and
+//                     the 5.13 third-vertex test of the edge stage (cases 22-27).
 //   convexSatSupportFold — P9.89: the stage-3 support folds read out per lane.
 
 #include "pxgTestFramework.h"
@@ -135,6 +136,13 @@ float lpFMax(float a, float b)
 // unseeded min(d0, min(d1, d2)), 2 = its max likewise, 4 = csSupportConvex's min
 // as min(d, minVal), 8 = its max as max(d, maxVal).  0 = the CUDA.
 int gSupVariant = 0;
+
+// gThirdVariant replays the edge stage WITHOUT parts of the 5.13 third-vertex test,
+// which cases 22-27 must tell apart from the CUDA: 1 = the +axis candidate is not
+// tested, 2 = the -axis candidate is not tested, 3 = neither (the 5.12 stage),
+// 4 = both are tested with a zero tolerance, 5 = with a tolerance of 1e-4 that is
+// not scaled by |toThirdVertex|.  0 = the CUDA.
+int gThirdVariant = 0;
 
 // supportTriangle, convexTriangle.cuh:507-518: seeded +-PX_MAX_F32, i = 0, 1, 2.
 void refSupportTriangle(const V3 t[3], V3 dir, float& minVal, float& maxVal)
@@ -344,8 +352,16 @@ SatResult refSat(const SatCase& c)
                     lPassed[l] = false;
                 else
                 {
-                    if (lSep3[l] < o0) { lSep3[l] = o0; lNorm3[l] = sv3; }
-                    if (lSep3[l] < o1) { lSep3[l] = o1; lNorm3[l] = mk(-sv3.x, -sv3.y, -sv3.z); }
+                    // 5.13: the third vertex may not be closer to the convex than the edge
+                    const V3 toThird = sub(c.t[(vStart + 2u) % 3u], c.t[vStart]);
+                    const float thirdProj = dot3(sv3, toThird);
+                    const float tol = (gThirdVariant == 4) ? 0.0f
+                                    : (gThirdVariant == 5) ? 1e-4f
+                                                           : 1e-4f * std::sqrt(dot3(toThird, toThird));
+                    const bool plusOk = thirdProj >= -tol || gThirdVariant == 1 || gThirdVariant == 3;
+                    const bool minusOk = thirdProj <= tol || gThirdVariant == 2 || gThirdVariant == 3;
+                    if (plusOk && lSep3[l] < o0) { lSep3[l] = o0; lNorm3[l] = sv3; }
+                    if (minusOk && lSep3[l] < o1) { lSep3[l] = o1; lNorm3[l] = mk(-sv3.x, -sv3.y, -sv3.z); }
                 }
             }
             for (uint32_t l = 0; l < LANES; ++l) if (!lPassed[l]) bailed = true;
@@ -484,6 +500,43 @@ void makeDrum(SatCase& c, uint32_t sides, float r, float hz)
 }
 
 struct SatPush { uint64_t input, output; uint32_t numCases, pad; };
+
+// The 5.13 third-vertex cases.  The triangle edge t0->t1 lies in a plane
+// x + z = const just outside the box's edge at x = z = 1, and its cross with any of the
+// four box edges parallel to y is the diagonal (1,0,1)/sqrt(2).  `gap` is the distance of
+// the edge beyond the box along that diagonal and `drop` how much closer to the box
+// the third vertex is.  Only t0->t1 is active, so nothing but this one axis can
+// commit an edge feature.
+//
+// The normal points AWAY from the box: the Gauss gate then keeps three of the four
+// y edges, and the triangle-normal stage (which only looks from the front) reports a
+// deep overlap, so the edge axis is the best one whenever it is accepted.
+//
+// The box table runs its parallel edges in both directions, which would offer the
+// same axis as a +axis AND as a -axis candidate.  `plus` orients all four y edges
+// alike, so exactly one of the two conditions decides.
+void makeThirdVertexCase(SatCase& c, bool plus, float gap, float drop)
+{
+    makeBox(c, 1.0f, 1.0f, 1.0f);
+    for (uint32_t e = 0; e < c.nbEdges; ++e)
+    {
+        const float dy = c.verts[c.vbe[2 * e + 0]].y - c.verts[c.vbe[2 * e + 1]].y;
+        if ((plus && dy < 0.0f) || (!plus && dy > 0.0f)) std::swap(c.vbe[2 * e + 0], c.vbe[2 * e + 1]);
+    }
+    c.scale = mk(1, 1, 1); c.rot[3] = 1.0f; c.contactDist = 0.02f;
+    const float r = 0.70710678f;
+    const float g = gap * r, h = (gap - drop) * r;
+    // (0,1,0) x (t1 - t0) = (0,1,0) x (1,0,-1) = (-1,0,-1), so t0 -> t1 runs the other
+    // way to make a +y convex edge give the outward diagonal (+1,0,+1)
+    c.t[0] = mk(1.5f + g, -0.25f, 0.5f + g);
+    c.t[1] = mk(0.5f + g, -0.25f, 1.5f + g);
+    c.t[2] = mk(1.0f + h, 1.5f, 1.0f + h);
+    c.triN = windingNormal(c.t);
+    if (c.triN.x + c.triN.z < 0.0f) c.triN = mk(-c.triN.x, -c.triN.y, -c.triN.z);
+    c.adj[0] = BOUNDARY; c.adj[1] = NONCONVEX_FLAG | 3u; c.adj[2] = NONCONVEX_FLAG | 4u;
+    c.probeIndex = 4;
+}
+const uint32_t FIRST_THIRD_CASE = 21u;   // index of case 22 in buildCases' list
 
 // The case list is shared by both tests in this file: convexSatStages checks the
 // three SAT stages one at a time, convexSelectFace checks the driver plus the
@@ -849,6 +902,28 @@ void buildCases(std::vector<SatCase>& cases)
         c.probeIndex = 2; c.name = "P9.89 overflowed axis hits the seed";
         cases.push_back(c);
     }
+
+    // Cases 22-27: the 5.13 third-vertex test, one trio per candidate.  |toThirdVertex|
+    // is about 1.89, so the CUDA's tolerance is about 1.89e-4:
+    //   22/25  the third vertex is 0.1 closer to the box than the edge.  The edge clears
+    //          the box by 0.05 but the third vertex overlaps by 0.05, and 5.12 committed
+    //          that as an edge axis; 5.13 rejects the candidate and a face axis stays.
+    //   23/26  1.5e-4 closer: inside the scaled tolerance (outside an unscaled 1e-4),
+    //          so the edge axis is accepted.
+    //   24/27  2.4e-4 closer: just outside the tolerance, rejected.
+    for (uint32_t k = 0; k < 6u; ++k)
+    {
+        static const char* names[6] = {
+            "5.13 +axis rejected by the third vertex", "5.13 +axis within the tolerance",
+            "5.13 +axis just outside the tolerance", "5.13 -axis rejected by the third vertex",
+            "5.13 -axis within the tolerance", "5.13 -axis just outside the tolerance" };
+        const float gap[3] = { 0.05f, 0.01f, 0.01f };
+        const float drop[3] = { 0.1f, 1.5e-4f, 2.4e-4f };
+        SatCase c;
+        makeThirdVertexCase(c, k < 3u, gap[k % 3u], drop[k % 3u]);
+        c.name = names[k];
+        cases.push_back(c);
+    }
 }
 
 PXG_TEST(convexSatStages)
@@ -954,7 +1029,7 @@ PXG_TEST(convexSatStages)
 
         // P9.89 diagnostic: does the GPU reproduce the pre-P9.89 folds' answer?
         // (Printed, not checked: it is how the twin was validated against the old
-        // shader, and after the fix it reads 18 of 21.)
+        // shader, and after the fix it reads all but the P9.89 cases.)
         {
             gSupVariant = 15;
             const SatResult tw = refSat(cases[i]);
@@ -980,6 +1055,34 @@ PXG_TEST(convexSatStages)
     PXG_CHECK_MSG(sawEdgeFeature, "some case commits an edge-cross axis");
     PXG_CHECK_MSG(sawStage3Reject, "some case is rejected by the edge-cross stage alone");
     PXG_CHECK_MSG(sawStage2Reject, "some case is rejected by the triangle-normal stage");
+
+    // 5.13: what the third-vertex test decides in cases 22-27, and that dropping any
+    // part of it changes the answer there (the GPU was compared with the CUDA above).
+    for (uint32_t k = 0; k < 6u; ++k)
+    {
+        const SatCase& c = cases[FIRST_THIRD_CASE + k];
+        const SatResult cuda = refSat(c);
+        const bool plus = k < 3u, accepted = (k % 3u) == 1u;
+        PXG_CHECK_MSG(cuda.p3 && (cuda.feature == EDGE_FEATURE_IDX) == accepted,
+                      "[%s] the edge axis is %s", c.name, accepted ? "accepted" : "rejected");
+        auto featureOf = [&](int variant) {
+            gThirdVariant = variant;
+            const SatResult twin = refSat(c);
+            gThirdVariant = 0;
+            return twin.feature;
+        };
+        if (!accepted)
+        {
+            PXG_CHECK_MSG(featureOf(3) == EDGE_FEATURE_IDX, "[%s] 5.12 commits the edge axis", c.name);
+            PXG_CHECK_MSG(featureOf(plus ? 1 : 2) == EDGE_FEATURE_IDX && featureOf(plus ? 2 : 1) == cuda.feature,
+                          "[%s] this candidate's own condition rejects it", c.name);
+        }
+        else
+        {
+            PXG_CHECK_MSG(featureOf(4) != EDGE_FEATURE_IDX, "[%s] a zero tolerance rejects it", c.name);
+            PXG_CHECK_MSG(featureOf(5) != EDGE_FEATURE_IDX, "[%s] an unscaled tolerance rejects it", c.name);
+        }
+    }
 
     // P9.89: the pre-P9.89 support folds, one line at a time, against the CUDA
     // oracle over the same cases.  Each must lose somewhere, or the fixture above

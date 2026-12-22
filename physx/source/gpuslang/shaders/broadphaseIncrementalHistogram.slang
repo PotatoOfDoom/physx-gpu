@@ -30,14 +30,19 @@
 // (gpubroadphase/src/CUDA/broadphase.cu):
 //   - computeIncrementalComparisonHistograms_Stage1: for every projection on
 //     each of the three axes, count how many overlap comparisons the
-//     incremental sweep-and-prune must perform for that projection, then run a
-//     per-block segmented exclusive prefix over those counts (writing the
-//     within-block running total to incrementalComparisons and the block total
-//     to incrementalBlockComparisons).
+//     incremental sweep-and-prune must perform for that projection, then write
+//     the exclusive prefix of those counts WITHIN each 32-projection warp
+//     (32-bit) to incrementalComparisons, each warp's 64-bit base within its
+//     block to incrementalWarpComparisons, and the 64-bit block total to
+//     incrementalBlockComparisons.
 //   - computeIncrementalComparisonHistograms_Stage2: exclusive prefix over the
 //     32 per-block totals (producing totalIncrementalComparisons) and adding
-//     each block's offset back into incrementalComparisons, yielding a
-//     device-wide exclusive prefix sum of the per-projection comparison counts.
+//     each block's offset to its warp bases, yielding a device-wide two-level
+//     exclusive prefix sum of the per-projection comparison counts.
+//
+// 5.13 introduced the two levels: the sum over all projections can exceed 32
+// bits after large teleports (5.12 kept one 32-bit prefix per projection and
+// wrapped), while one projection and one warp of them always fit.
 //
 // Comparison count for a projection is a difference of two entries of a
 // prefix-sum histogram, selected from a 2x2x3 table indexed by
@@ -91,9 +96,10 @@ bool isDeletedProjection(uint sortedHandle)
     return (sortedHandle & (1u << 2)) != 0u;
 }
 
-groupshared uint gsLane[BLOCK];         // per-lane scan scratch
-groupshared uint gsWarp[WARPS_PER_BLOCK];
-groupshared uint gsBlockAccum;          // running total over this block's tiles
+groupshared uint gsLane[BLOCK];         // per-lane scan scratch (a warp's sum fits 32 bits)
+groupshared uint64_t gsWarp[WARPS_PER_BLOCK];
+groupshared uint64_t gsBlockAccum;      // running total over this block's tiles
+groupshared uint64_t gsBlockBase[NUM_BLOCKS]; // stage 2: exclusive prefix over the block totals
 
 // inclusive scan of gsLane within each 32-lane warp (all warps in parallel)
 void warpScanLane(uint tid)
@@ -114,12 +120,12 @@ void warpScanLane(uint tid)
 void scanWarpTotals(uint tid)
 {
     const bool active = tid < WARPS_PER_BLOCK;
-    uint p0 = active ? gsWarp[tid] : 0u;
-    uint pInc = p0;
+    const uint64_t p0 = active ? gsWarp[tid] : 0ull;
+    uint64_t pInc = p0;
     for (uint off = 1; off < WARPS_PER_BLOCK; off <<= 1)
     {
         const bool take = active && tid >= off;
-        const uint pa = take ? gsWarp[tid - off] : 0u;
+        const uint64_t pa = take ? gsWarp[tid - off] : 0ull;
         GroupMemoryBarrierWithGroupSync();
         pInc += pa;
         if (active) gsWarp[tid] = pInc;
@@ -152,7 +158,7 @@ void computeIncrementalComparisonHistograms_Stage1(uint3 gtid : SV_GroupThreadID
     for (uint axis = 0; axis < 3; ++axis)
     {
         if (tid == 0)
-            gsBlockAccum = 0;
+            gsBlockAccum = 0ull;
         GroupMemoryBarrierWithGroupSync();
 
         // per-axis device pointers (boxProjectionRanks[axis], boxHandles[0][axis],
@@ -161,6 +167,7 @@ void computeIncrementalComparisonHistograms_Stage1(uint3 gtid : SV_GroupThreadID
         Ptr<uint> ranks = Ptr<uint>(desc[0].boxProjectionRanks[axis]);
         Ptr<uint> handles = Ptr<uint>(desc[0].boxHandles[axis]);
         Ptr<uint> incCmp = Ptr<uint>(desc[0].incrementalComparisons[axis]);
+        Ptr<uint64_t> warpCmp = Ptr<uint64_t>(desc[0].incrementalWarpComparisons[axis]);
 
         for (uint it = 0; it < numIterationPerBlock; ++it)
         {
@@ -199,9 +206,9 @@ void computeIncrementalComparisonHistograms_Stage1(uint3 gtid : SV_GroupThreadID
             warpScanLane(tid);
             const uint res = gsLane[tid] - comparisons;
             if (lane == WARP - 1)
-                gsWarp[warpIndex] = gsLane[tid];
+                gsWarp[warpIndex] = uint64_t(gsLane[tid]);
 
-            const uint accum = gsBlockAccum; // running total of previous tiles
+            const uint64_t accum = gsBlockAccum; // running total of previous tiles
             GroupMemoryBarrierWithGroupSync();
 
             scanWarpTotals(tid); // gsWarp -> exclusive prefixes; gsBlockAccum += tile total
@@ -209,20 +216,26 @@ void computeIncrementalComparisonHistograms_Stage1(uint3 gtid : SV_GroupThreadID
             GroupMemoryBarrierWithGroupSync();
 
             if (readIdx < nbProjections)
-                incCmp[readIdx] = accum + res + gsWarp[warpIndex];
+            {
+                incCmp[readIdx] = res;
+
+                // The warp's base is relative to this block here, stage 2 adds the block's base
+                if (lane == 0)
+                    warpCmp[readIdx / WARP] = accum + gsWarp[warpIndex];
+            }
 
             GroupMemoryBarrierWithGroupSync();
         }
 
         if (tid == 0)
-            (Ptr<uint>(desc[0].incrementalBlockComparisons[axis]))[blockIdx] = gsBlockAccum;
+            (Ptr<uint64_t>(desc[0].incrementalBlockComparisons[axis]))[blockIdx] = gsBlockAccum;
 
         GroupMemoryBarrierWithGroupSync();
     }
 }
 
 // ---------------------------------------------------------------------------
-// stage 2: exclusive prefix over the per-block totals + fold into each block
+// stage 2: exclusive prefix over the per-block totals + fold into the warp bases
 // ---------------------------------------------------------------------------
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -238,19 +251,25 @@ void computeIncrementalComparisonHistograms_Stage2(uint3 gtid : SV_GroupThreadID
     const uint nbBlocksRequired = (nbProjections + BLOCK - 1) / BLOCK;
     const uint numIterationPerBlock = (nbBlocksRequired + NUM_BLOCKS - 1) / NUM_BLOCKS;
 
+    // Same partition as stage 1.  Only the warp bases need the block's base, the
+    // per-projection offsets are relative to their warp.
+    const uint nbWarps = (nbProjections + WARP - 1) / WARP;
+    const uint firstWarp = blockIdx * numIterationPerBlock * WARPS_PER_BLOCK;
+    const uint lastWarp = min(firstWarp + numIterationPerBlock * WARPS_PER_BLOCK, nbWarps);
+
     for (uint axis = 0; axis < 3; ++axis)
     {
-        Ptr<uint> incBlock = Ptr<uint>(desc[0].incrementalBlockComparisons[axis]);
-        Ptr<uint> incCmp = Ptr<uint>(desc[0].incrementalComparisons[axis]);
+        Ptr<uint64_t> incBlock = Ptr<uint64_t>(desc[0].incrementalBlockComparisons[axis]);
+        Ptr<uint64_t> warpCmp = Ptr<uint64_t>(desc[0].incrementalWarpComparisons[axis]);
 
         // exclusive prefix over the 32 per-block comparison totals
         if (tid == 0)
         {
-            uint acc = 0;
+            uint64_t acc = 0ull;
             for (uint b = 0; b < NUM_BLOCKS; ++b)
             {
-                const uint v = incBlock[b];
-                gsLane[b] = acc; // exclusive prefix -> block offset
+                const uint64_t v = incBlock[b];
+                gsBlockBase[b] = acc; // exclusive prefix -> block offset
                 acc += v;
             }
             if (blockIdx == 0)
@@ -258,14 +277,14 @@ void computeIncrementalComparisonHistograms_Stage2(uint3 gtid : SV_GroupThreadID
         }
         GroupMemoryBarrierWithGroupSync();
 
-        const uint blockAccumulation = gsLane[blockIdx];
+        const uint64_t blockAccumulation = gsBlockBase[blockIdx];
 
-        for (uint it = 0; it < numIterationPerBlock; ++it)
+        for (uint i = firstWarp + tid; i < lastWarp; i += BLOCK)
         {
-            const uint blockId = blockIdx * numIterationPerBlock + it;
-            const uint readIdx = blockId * BLOCK + tid;
-            if (readIdx < nbProjections)
-                incCmp[readIdx] = incCmp[readIdx] + blockAccumulation;
+            // The clamp bounds the address the masked-off SIMD lanes form past the last
+            // warp (P9.22); a live lane's index is unchanged.
+            const uint w = min(i, nbWarps - 1u);
+            warpCmp[w] = warpCmp[w] + blockAccumulation;
         }
 
         GroupMemoryBarrierWithGroupSync();

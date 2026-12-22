@@ -76,15 +76,19 @@ struct SimCoreAbiParams
     uint64_t scDesc; // const PxgSimulationCoreDesc*
 };
 
-// ENGINE launch ABI of mergeChangedAABBMgrHandlesLaunch (P9.79): also exactly
-// one device pointer ({8} blob), but to a DIFFERENT descriptor —
-// PxgUpdateActorDataDesc, the direct-GPU API's smaller twin.  Kept as its own
-// push block rather than folded into SimCoreAbiParams: the two blobs happen to
-// be the same size, and a shared name would make that coincidence look like a
-// shared layout.
-struct UpdateActorAbiParams
+// ENGINE launch ABI of mergeChangedAABBMgrHandlesLaunch: 5.13 passes the buffers
+// themselves instead of a PxgUpdateActorDataDesc*, because the step can reallocate
+// them after that descriptor was uploaded.  {8,4,8,4,8,4} = 44 -> 48 B.
+struct MergeAabbHandlesParams
 {
-    uint64_t updateActorDesc; // const PxgUpdateActorDataDesc*
+    uint64_t updated;                 // @0  const PxU32* (direct-API update flags, one per element)
+    uint nbUpdated;                   // @8  a multiple of 32
+    uint _pad0;                       // @12
+    uint64_t groups;                  // @16 const PxU32* (broadphase filter groups)
+    uint nbGroups;                    // @24
+    uint _pad1;                       // @28
+    uint64_t changedAABBMgrHandles;   // @32 PxU32*
+    uint nbChangedAABBMgrHandleWords; // @40 (+4 pad -> 48)
 };
 
 [[vk::push_constant]]
@@ -94,7 +98,7 @@ ConstantBuffer<UpdateBoundsParams> gParams;
 ConstantBuffer<SimCoreAbiParams> gSimCoreAbi;
 
 [[vk::push_constant]]
-ConstantBuffer<UpdateActorAbiParams> gUpdateActorAbi;
+ConstantBuffer<MergeAabbHandlesParams> gMergeAabb;
 
 RWStructuredBuffer<PxgShapeSim> gShapeSims;             // binding 0
 RWStructuredBuffer<PxgShape> gShapes;                   // binding 1
@@ -233,6 +237,27 @@ void updateBounds(PxgShapeSim shapeSim, PxgTransform28 pose, uint index)
 // (updateBoundsBda / updateCacheAndBoundBda moved to pxgSlangCacheBound.slang
 //  -- P8.117a lift)
 
+// mirrors getShapeAbsPose() (5.13), shared by the merge and the update after the
+// solver, so that both compute the same shape pose.  gArticulations is only read for
+// an articulation link.
+PxgTransform28 getShapeAbsPose(PxgShapeSim shapeSim, PxgBodySim bodySim, uint64_t gArticulations)
+{
+    const uint2 nodeIndex = shapeSim.mBodySimIndex;
+    if (nodeIndexIsArticulation(nodeIndex))
+    {
+        const uint articulationId = bodySim.articulationRemapId;
+        const uint linkId = nodeIndexArticulationLinkId(nodeIndex);
+        // articulation.linkBody2Worlds / linkBody2Actors (PxTransform, 28-byte stride)
+        Ptr<PxgTransform28> linkBody2Worlds = Ptr<PxgTransform28>(
+            artiLinkTransformArray(gArticulations, articulationId, PXG_ARTI_LINK_BODY2WORLDS_OFFSET));
+        Ptr<PxgTransform28> linkBody2Actors = Ptr<PxgTransform28>(
+            artiLinkTransformArray(gArticulations, articulationId, PXG_ARTI_LINK_BODY2ACTORS_OFFSET));
+        return getAbsPose(linkBody2Worlds[linkId], shapeSim.mTransform, linkBody2Actors[linkId]);
+    }
+    return getAbsPose(makeTransform28(bodySim.body2World.q, bodySim.body2World.p.xyz), shapeSim.mTransform,
+                      makeTransform28(bodySim.body2Actor_maxImpulseW.q, bodySim.body2Actor_maxImpulseW.p.xyz));
+}
+
 // mirrors updateTransformCacheAndBoundArrayLaunch() in
 // updateTransformAndBoundArray.cu — ENGINE launch ABI: one push argument
 // (the PxgSimulationCoreDesc device pointer), grid-stride loop over shapes,
@@ -302,8 +327,6 @@ void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_Dispatc
                 if (activeNodeIndex != 0xFFFFFFFFu)
                 {
                     const uint internalFlags = gSleepDataP[activeNodeIndex].internalFlags;
-                    const PxgTransform28 body2World =
-                        makeTransform28(bodySim.body2World.q, bodySim.body2World.p.xyz);
 
                     if ((internalFlags & PXG_BODY_FREEZE_THIS_FRAME) != 0 && (internalFlags & PXG_BODY_FROZEN) != 0)
                     {
@@ -320,9 +343,7 @@ void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_Dispatc
                         if (isBP)
                             updated[elementIndex] = 1;
 
-                        const PxgTransform28 body2Actor = makeTransform28(
-                            bodySim.body2Actor_maxImpulseW.q, bodySim.body2Actor_maxImpulseW.p.xyz);
-                        const PxgTransform28 absPos = getAbsPose(body2World, shapeSim.mTransform, body2Actor);
+                        const PxgTransform28 absPos = getShapeAbsPose(shapeSim, bodySim, 0ull);
 
                         updateCacheAndBoundBda(absPos, shapeSim, elementIndex, gTransformCacheP, gBoundsP,
                                                gShapesP, isBPOrSq);
@@ -341,22 +362,10 @@ void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_Dispatc
                 const PxgSolverBodySleepData artiSleepData = gArticulationSleepData[articulationId];
                 const uint internalFlags = artiSleepData.internalFlags;
 
-                const uint linkId = nodeIndexArticulationLinkId(bodySimNodeIndex);
-
-                // articulation.linkBody2Worlds[linkId] (PxTransform, 28-byte stride)
-                Ptr<PxgTransform28> linkBody2Worlds = Ptr<PxgTransform28>(
-                    artiLinkTransformArray(gArticulations, articulationId, PXG_ARTI_LINK_BODY2WORLDS_OFFSET));
-                const PxgTransform28 body2World = linkBody2Worlds[linkId];
-
                 if (isBP)
                     updated[elementIndex] = 1;
 
-                // articulation.linkBody2Actors[linkId]
-                Ptr<PxgTransform28> linkBody2Actors = Ptr<PxgTransform28>(
-                    artiLinkTransformArray(gArticulations, articulationId, PXG_ARTI_LINK_BODY2ACTORS_OFFSET));
-                const PxgTransform28 body2Actor = linkBody2Actors[linkId];
-
-                const PxgTransform28 absPos = getAbsPose(body2World, shapeSim.mTransform, body2Actor);
+                const PxgTransform28 absPos = getShapeAbsPose(shapeSim, bodySim, gArticulations);
 
                 updateCacheAndBoundBda(absPos, shapeSim, elementIndex, gTransformCacheP, gBoundsP,
                                        gShapesP, isBPOrSq);
@@ -520,33 +529,33 @@ void updateChangedAABBMgrHandlesLaunch(uint3 groupThreadId : SV_GroupThreadID,
     }
 }
 
-// mirrors mergeChangedAABBMgrHandlesLaunch() in updateTransformAndBoundArray.cu:217
+// mirrors mergeChangedAABBMgrHandlesLaunch() in updateTransformAndBoundArray.cu
 // -- the DIRECT-GPU API's twin of the kernel directly above.
 //
-// *** WHAT IS DIFFERENT, AND WHY BOTH EXIST. ***
+// Same ballot, same one-word-per-32-shapes packing, and three differences:
 //
-// Same ballot, same one-word-per-32-shapes packing, and exactly two differences:
+//   1. the inputs arrive as launch arguments (5.13; until 5.12 through a
+//      PxgUpdateActorDataDesc uploaded in the previous step, whose pointers could
+//      be stale).  `updated` holds the DIRECT-API update flags.
+//   2. `|=` instead of `=`.  The CPU-side API and the direct-GPU API each maintain
+//      their own idea of which shapes moved this frame, and the broadphase needs
+//      the UNION.  An `=` here would silently drop every handle the CPU path
+//      marked, and the broadphase would never re-sweep those shapes.
+//   3. (5.13) an element without a filter group -- a shape with neither the
+//      simulation nor the trigger flag -- has no bounds in the broadphase and is
+//      not marked.
 //
-//   1. the descriptor.  The sibling reads PxgSimulationCoreDesc; this one reads
-//      PxgUpdateActorDataDesc, which is uploaded on a different schedule (see
-//      PxgSimulationCore::gpuDmaUpdateData) and whose mUpdated array is the
-//      DIRECT-API changed-handle bitmap rather than the pipeline's own.
-//   2. `|=` instead of `=`.  That single character is the whole point of the
-//      kernel: the CPU-side API and the direct-GPU API each maintain their own
-//      idea of which shapes moved this frame, and the broadphase needs the
-//      UNION.  An `=` here would silently drop every handle the CPU path marked,
-//      and the broadphase would never re-sweep those shapes.
-//
-// Launched from ScPipeline.cpp:355, once per step, under
-// `if (isDirectGPUAPIInitialized())` -- which is why nothing in this harness
-// reached it before PXG_SCENE=directapi existed (P9.79).  Engine launch is
-// grid 64 / block 256 (PxgSimulationCoreKernelGridDim/BlockDim::UPDATE_AABBMGR_HANDLES).
+// Launched from PxgSimulationCore::mergeChangedAABBMgHandle, once per step and only
+// with the direct GPU API on; grid 64 / block 256
+// (PxgSimulationCoreKernelGridDim/BlockDim::UPDATE_AABBMGR_HANDLES).
 //
 // The groupshared-OR stands in for __ballot_sync for the same reason as in the
 // sibling: the llvmpipe subgroup width is not a fixed 32.  The read-modify-write
 // is done by each warp's lane 0 alone, exactly as the CUDA does it -- one thread
 // per word, so no atomic is needed and none is used.  Like the sibling, the group
 // is the CUDA's 256-thread block, one word per warp per pass.
+static const uint BP_FILTER_GROUP_INVALID = 0xFFFFFFFFu; // Bp::FilterGroup::eINVALID (BpFiltering.h)
+
 groupshared uint gAabbMgrMergeWord[AABB_HANDLES_WARPS];
 
 [shader("compute")]
@@ -554,14 +563,14 @@ groupshared uint gAabbMgrMergeWord[AABB_HANDLES_WARPS];
 void mergeChangedAABBMgrHandlesLaunch(uint3 groupThreadId : SV_GroupThreadID,
                                       uint3 groupId : SV_GroupID)
 {
-    const PxgUpdateActorDataDescGpu desc =
-        (Ptr<PxgUpdateActorDataDescGpu>(gUpdateActorAbi.updateActorDesc))[0];
+    // Both bounds are multiples of 32, so whole warps enter and leave the loop together.
+    const uint numElements = min(gMergeAabb.nbChangedAABBMgrHandleWords * 32u, gMergeAabb.nbUpdated);
+    const uint numWords = numElements / 32u;
+    const uint nbGroups = gMergeAabb.nbGroups;
 
-    const uint numWords = desc.mBitMapWordCounts;
-    const uint numElements = numWords * 32u;
-
-    Ptr<uint> updated = Ptr<uint>(desc.mUpdated);
-    Ptr<uint> changed = Ptr<uint>(desc.mChangedAABBMgrHandles);
+    Ptr<uint> updated = Ptr<uint>(gMergeAabb.updated);
+    Ptr<uint> groups = Ptr<uint>(gMergeAabb.groups);
+    Ptr<uint> changed = Ptr<uint>(gMergeAabb.changedAABBMgrHandles);
 
     const uint lane = groupThreadId.x & 31u;
     const uint warpInGroup = groupThreadId.x >> 5;
@@ -574,11 +583,14 @@ void mergeChangedAABBMgrHandlesLaunch(uint3 groupThreadId : SV_GroupThreadID,
         GroupMemoryBarrierWithGroupSync();
 
         const uint w = base + warpInGroup;
-        const uint shape = w * 32u + lane;
-        // The clamp bounds the address the masked-off SIMD lanes form past the last word
+        // The clamps bound the addresses the masked-off SIMD lanes form past the last word
         // (P9.22); a live lane's index is unchanged.
-        if (w < numWords && updated[min(shape, numElements - 1u)] != 0u)
-            InterlockedOr(gAabbMgrMergeWord[warpInGroup], 1u << lane);
+        const uint shape = min(w * 32u + lane, numElements - 1u);
+        if (w < numWords && shape < nbGroups && updated[shape] != 0u)
+        {
+            if (groups[min(shape, nbGroups - 1u)] != BP_FILTER_GROUP_INVALID)
+                InterlockedOr(gAabbMgrMergeWord[warpInGroup], 1u << lane);
+        }
         GroupMemoryBarrierWithGroupSync();
 
         if (lane == 0 && w < numWords)
@@ -587,140 +599,82 @@ void mergeChangedAABBMgrHandlesLaunch(uint3 groupThreadId : SV_GroupThreadID,
     }
 }
 
-// ENGINE launch ABI of mergeTransformCacheAndBoundArrayChanges (P9.95):
-// exactly the CUDA parameter list (updateTransformAndBoundArray.cu:29-37),
-// packed by PxgSimulationController::mergeBoundsAndTransformsChanges ->
-// {8,8,8,8,8,8,4} = 52 -> 56 B.  5.12 inserted the PxgUpdateActorDataDesc*
-// as argument #2 (5.6.1: {8,8,8,8,8,4} = 48 B).
-// The three "CPU" arrays are pinned host allocations (the scene's host
-// allocator is gpucommon PxgMemoryManager's pinned callback, i.e. memHostAlloc
-// on the Vulkan context) that reach the
-// blob ALREADY translated to device addresses by getMappedDevicePtr
-// (:730-737); the ABI row's hostPtrMask is therefore 0, as for every other
+// ENGINE launch ABI of mergeTransformCacheAndBoundArrayChanges: exactly the CUDA
+// parameter list, packed by PxgSimulationController::mergeBoundsAndTransformsChanges
+// -> {8,8,8,8,4,8,4,8,8,8,8} = 88 B (5.13; 5.12 had a PxgUpdateActorDataDesc* and no
+// pose sources, 56 B).
+// The "CPU" arrays and the records are pinned host allocations (the scene's host
+// allocator is gpucommon PxgMemoryManager's pinned callback, i.e. memHostAlloc on the
+// Vulkan context) that reach the blob ALREADY translated to device addresses by
+// getMappedDevicePtr; the ABI row's hostPtrMask is therefore 0, as for every other
 // argument here.
 struct MergeTcBoundParams
 {
     uint64_t deviceBounds;     // @0  PxBounds3*                     (GPU-BP mBoxFpBoundsBuf)
     uint64_t deviceTransforms; // @8  PxsCachedTransform*            (NP transform cache)
-    uint64_t updateActorDesc;  // @16 PxgUpdateActorDataDesc*        (device copy, mUpdated @48)
-    uint64_t boundsArray;      // @24 const PxBounds3*               (mapped PxgBoundsArray::mBounds)
-    uint64_t transformsArray;  // @32 const PxsCachedTransform*      (mapped PxsTransformCache)
-    uint64_t changes;          // @40 const PxgBoundTransformUpdate* (mapped staging, 8 B per record)
-    uint numChanges;           // @48 (+4 pad -> 56)
+    uint64_t boundsArray;      // @16 const PxBounds3*               (mapped PxgBoundsArray::mBounds)
+    uint64_t transformsArray;  // @24 const PxsCachedTransform*      (mapped PxsTransformCache)
+    uint numTransforms;        // @32
+    uint _pad0;                // @36
+    uint64_t changes;          // @40 const PxgBoundTransformUpdate* (mapped staging, 4 B per record)
+    uint numChanges;           // @48
+    uint _pad1;                // @52
+    uint64_t shapeSims;        // @56 const PxgShapeSim*
+    uint64_t bodySims;         // @64 const PxgBodySim*
+    uint64_t articulations;    // @72 const PxgArticulation*
+    uint64_t shapes;           // @80 const PxgShape*
 };
 
 [[vk::push_constant]]
 ConstantBuffer<MergeTcBoundParams> gMergeTcBound;
 
 // The CUDA indexes with 64-bit pointer arithmetic (ptr[PxU32] = base + u64(i) *
-// sizeof), and so does this port.  A 32-bit WORD index (slot * 6u, slot * 8u)
-// would wrap mod 2^32 and hide a missing 0x7FFFFFFF mask: (2^31 + f) * 6 ==
-// 6f (mod 2^32), so the masked and the unmasked index would address the same
-// word.  The byte strides are kept apart from the word counts so a mutant of
-// one cannot silently be a mutant of the other.
+// sizeof), and so does this port.
 static const uint64_t MERGE_BOUNDS_BYTES = 24ull;    // sizeof(PxBounds3)
 static const uint64_t MERGE_TRANSFORM_BYTES = 32ull; // sizeof(PxsCachedTransform), flags @28
 static const uint MERGE_BOUNDS_WORDS = 6u;
 static const uint MERGE_TRANSFORM_WORDS = 8u;
 
-// dstBase[dstSlot] = srcBase[srcSlot] -- the PxBounds3 struct assignment, 24 B.
-// Moved as uint words, not floats (the P9.93 convention for pure moves): a
-// float load/store pair need not preserve sNaN payloads or denormals, a CUDA
-// struct copy does.  All words are loaded before any is stored, as a struct
-// assignment reads its source before it writes (only observable for
-// dst == src, which no producer emits).
-void mergeCopyBounds(uint64_t dstBase, uint dstSlot, uint64_t srcBase, uint srcSlot)
+// PxgBoundTransformUpdate (PxgBoundTransformUpdate.h): one PxU32, the top bit holds
+// where the merge takes the element's bounds and transform from.
+static const uint MERGE_KIND_MASK = 1u << 31;             // eKIND_MASK
+static const uint MERGE_INDEX_MASK = 0x7FFFFFFFu;         // eINDEX_MASK
+static const uint MERGE_COMPUTE_FROM_GPU_POSE = 0u;       // eCOMPUTE_FROM_GPU_POSE
+
+// dstBase[slot] = srcBase[slot], moved as uint words, not floats (the P9.93
+// convention for pure moves): a float load/store pair need not preserve sNaN payloads
+// or denormals, a CUDA struct copy does.
+void mergeCopyWords(uint64_t dstBase, uint64_t srcBase, uint slot, uint64_t strideBytes, uint words)
 {
-    Ptr<uint> dst = Ptr<uint>(dstBase + uint64_t(dstSlot) * MERGE_BOUNDS_BYTES);
-    Ptr<uint> src = Ptr<uint>(srcBase + uint64_t(srcSlot) * MERGE_BOUNDS_BYTES);
-    uint w[MERGE_BOUNDS_WORDS];
-    for (uint k = 0u; k < MERGE_BOUNDS_WORDS; ++k)
-        w[k] = src[k];
-    // load mergeCopyBounds
-    for (uint k = 0u; k < MERGE_BOUNDS_WORDS; ++k)
-        dst[k] = w[k];
-    // end mergeCopyBounds
+    Ptr<uint> dst = Ptr<uint>(dstBase + uint64_t(slot) * strideBytes);
+    Ptr<uint> src = Ptr<uint>(srcBase + uint64_t(slot) * strideBytes);
+    for (uint k = 0u; k < words; ++k)
+        dst[k] = src[k];
 }
 
-// dstBase[dstSlot] = srcBase[srcSlot] -- the PxsCachedTransform struct
-// assignment, 32 B including the flags word @28 (eFROZEN), which the CUDA
-// struct copy moves as well.
-void mergeCopyTransform(uint64_t dstBase, uint dstSlot, uint64_t srcBase, uint srcSlot)
-{
-    Ptr<uint> dst = Ptr<uint>(dstBase + uint64_t(dstSlot) * MERGE_TRANSFORM_BYTES);
-    Ptr<uint> src = Ptr<uint>(srcBase + uint64_t(srcSlot) * MERGE_TRANSFORM_BYTES);
-    uint w[MERGE_TRANSFORM_WORDS];
-    for (uint k = 0u; k < MERGE_TRANSFORM_WORDS; ++k)
-        w[k] = src[k];
-    // load mergeCopyTransform
-    for (uint k = 0u; k < MERGE_TRANSFORM_WORDS; ++k)
-        dst[k] = w[k];
-    // end mergeCopyTransform
-}
-
-// mirrors mergeTransformCacheAndBoundArrayChanges() in updateTransformAndBoundArray.cu:52
+// mirrors mergeTransformCacheAndBoundArrayChanges() in updateTransformAndBoundArray.cu
 // -- the DIRECT-GPU API's between-steps merge.  With eENABLE_DIRECT_GPU_API the
-// bounds and the transform cache are uploaded whole only on the first step
-// (PxgSimulationController.cpp:707-710); every shape added or re-inserted
-// after that is recorded by PxgBoundsArray::updateChanges
-// (PxgAABBManager.h:308-321) and merged here, one thread per record:
-//   indexFrom's MSB set   (isNew: a new shape, or setBounds) -> copy the slot
-//                         from the CPU arrays;
-//   indexFrom's MSB clear (a re-insertion under a new element id,
-//                         ScShapeSimBase.cpp:106-157) -> move the slot within
-//                         the DEVICE arrays, whose contents are the live GPU
-//                         state the CPU arrays do not have.
+// bounds and the transform cache are uploaded whole only on the first step; every
+// element added or re-inserted after that is recorded by PxgBoundsArray::updateChanges
+// and merged here, one thread per record:
+//   eCOPY_FROM_CPU         -> copy the slot from the CPU arrays.  An aggregate has
+//                             bounds but no transform cache entry, so its transform
+//                             is copied only below numTransforms.
+//   eCOMPUTE_FROM_GPU_POSE -> compute transform and bounds from the pose the body or
+//                             link has on the GPU, which the CPU arrays do not have.
+//                             A shape removed after its re-insertion has no body.
+// (5.12 moved the slot within the device arrays instead, together with its update flag.)
 //
 // One thread per change and NO grid-stride loop: the host sizes the grid to
-// ceil(numChanges / 256) (PxgSimulationController.cpp:756-760) and never
-// launches with numChanges == 0 (:712).  numthreads == the CUDA block (256,
-// PxgSimulationCoreKernelIndices.h:44) because the bridge forwards only the grid.
+// ceil(numChanges / 256) and never launches with numChanges == 0.  numthreads == the
+// CUDA block (256) because the bridge forwards only the grid.
 //
-// Speculation (P9.22/P9.23): on llvmpipe the per-lane guard becomes a mask and
-// the loads under it are still issued for the excluded lanes, so the record
-// index is clamped to the last real record.  With that, every lane holds a
-// real record, and the copy addresses stay in range for both branches.  The
-// device BOUNDS are grown to the CPU bounds array's size before the launch
-// (:741-747); the device TRANSFORM CACHE is grown only to mUsedSize
-// (PxsTransformCache::getTotalSize, PxsTransformCache.h:109-111), which is
-// <= the CPU array's power-of-two capacity.  Every recorded index went through
-// PxsTransformCache::initEntry (mUsedSize > index), so it is in range for both.
-// Unverified upstream candidate (read, not run; documented, not reported):
-// PxgAABBManager::createAggregate (PxgAABBManager.cpp:292) records a new
-// bounds entry via setBounds, but ScScene.cpp:2855-2859 runs no transform-cache
-// initEntry for the aggregate, so a PxAggregate added alone between steps could
-// make the merge copy transformsArray[aggIdx] past mUsedSize -- the CUDA and
-// this port behave the same.
-// check_speculated_loads.py sees the clamp through `rec` (measured: the same
-// entry spelled `changes[idx * 2u + ...]` without the clamp adds two LOW-launch
-// findings), but it does NOT analyse the memory-sourced copy indices, and
-// removing the clamp is invisible to it and to every fixture (the guard masks
-// all stores).  The clamp is protected by review, not by a gate.
+// Speculation (P9.22/P9.23): on llvmpipe the per-lane guard becomes a mask, so the
+// record index is clamped to the last real record, and a copy record's index -- an
+// aggregate's can lie past the shape sims -- is not used to form a shape-sim address.
 //
-// Not reproduced, because it cannot be observed: the CUDA reads
-// changes[idx].indexFrom twice; the array is const and restrict and nothing
-// writes it during the launch, so one read is the same value.
-//
-// Upstream candidates, NOT verified at runtime and NOT changed here (the port
-// reproduces the CUDA):
-//   - Two records can target one slot in one launch, and then the result
-//     depends on scheduling: resetFiltering twice on one shape in one window
-//     records {j, i} and then {j, j|new} (the second call finds the shape
-//     pending insert and keeps the id, ScShapeSimBase.cpp:108-147).  The isNew
-//     writer would also copy a stale host pose for a dynamic in direct mode.
-//   - isNew copies the CPU slot, which for a DYNAMIC body in direct mode holds
-//     the pose the host last knew (writeback is off): attachShape on a moved
-//     dynamic after init merges its new shape at the spawn pose for one step
-//     (ScShapeSimBase.cpp:184-191).
-//   - The merge runs only when a shape instance changed
-//     (PxgSimulationController.cpp:799); a change recorded without one would be
-//     dropped at resetChanges (PxgSimulationCore.cpp:2256-2261).  No public
-//     trigger is known.
-//   - Port-only: dispatches are deferred to the next flush, so a host write to
-//     the mapped CPU arrays between this launch and the flush would be seen by
-//     the kernel.  Every window in PXG_SCENE=directapimerge opens after
-//     fetchResults(true); re-examine if a scene ever edits between simulate and
-//     fetchResults.
+// Port-only: dispatches are deferred to the next flush, so a host write to the mapped
+// CPU arrays between this launch and the flush would be seen by the kernel.
 [shader("compute")]
 [numthreads(BLOCK_SIZE, 1, 1)]
 void mergeTransformCacheAndBoundArrayChanges(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -734,26 +688,36 @@ void mergeTransformCacheAndBoundArrayChanges(uint3 dispatchThreadId : SV_Dispatc
     if (idx < numChanges)
     {
         const uint rec = min(idx, numChanges - 1u);   // speculation clamp (P9.22); the guard decides
-        Ptr<uint> changes = Ptr<uint>(gMergeTcBound.changes);
-        const uint indexTo = changes[rec * 2u + 0u];
-        const uint rawFrom = changes[rec * 2u + 1u];
-        const uint indexFrom = rawFrom & 0x7FFFFFFFu;
-        const bool isNew = (rawFrom & (1u << 31u)) != 0u;
-        if (isNew)
+        const uint raw = (Ptr<uint>(gMergeTcBound.changes))[rec];
+        const uint index = raw & MERGE_INDEX_MASK;
+        const uint kind = raw & MERGE_KIND_MASK;
+        // speculation clamp; before the branch, because inside it the condition folds to true
+        const uint simIndex = (kind == MERGE_COMPUTE_FROM_GPU_POSE) ? index : 0u;
+        if (kind == MERGE_COMPUTE_FROM_GPU_POSE)
         {
-            mergeCopyBounds(gMergeTcBound.deviceBounds, indexTo, gMergeTcBound.boundsArray, indexFrom);
-            mergeCopyTransform(gMergeTcBound.deviceTransforms, indexTo, gMergeTcBound.transformsArray, indexFrom);
+            const PxgShapeSim shapeSim = (Ptr<PxgShapeSim>(gMergeTcBound.shapeSims))[simIndex];
+            // PxNodeIndex::isValid() == !isStaticBody()
+            if (!nodeIndexIsStaticBody(shapeSim.mBodySimIndex))
+            {
+                const uint shapeFlags = shapeSim.mShapeFlags_mShapeType & 0xFFFFu;
+                const bool isBPOrSq =
+                    (shapeFlags & (PXG_SHAPE_SIMULATION | PXG_SHAPE_TRIGGER | PXG_SHAPE_SCENE_QUERY)) != 0;
+                const PxgBodySim bodySim =
+                    (Ptr<PxgBodySim>(gMergeTcBound.bodySims))[nodeIndexIndex(shapeSim.mBodySimIndex)];
+                updateCacheAndBoundBda(getShapeAbsPose(shapeSim, bodySim, gMergeTcBound.articulations), shapeSim, index,
+                                       Ptr<PxsCachedTransform>(gMergeTcBound.deviceTransforms),
+                                       Ptr<PxBounds3Gpu>(gMergeTcBound.deviceBounds),
+                                       Ptr<PxgShapeGpu>(gMergeTcBound.shapes), isBPOrSq);
+            }
         }
         else
         {
-            mergeCopyBounds(gMergeTcBound.deviceBounds, indexTo, gMergeTcBound.deviceBounds, indexFrom);
-            mergeCopyTransform(gMergeTcBound.deviceTransforms, indexTo, gMergeTcBound.deviceTransforms, indexFrom);
-            // 5.12: a re-inserted bound (e.g. a kinematic/dynamic switch) carries its
-            // direct-GPU-API mUpdated flag from indexFrom to indexTo, and the source
-            // flag is reset.
-            Ptr<uint> updated = Ptr<uint>((Ptr<PxgUpdateActorDataDescGpu>(gMergeTcBound.updateActorDesc))[0].mUpdated);
-            updated[indexTo] = updated[indexFrom];
-            updated[indexFrom] = 0u;
+            mergeCopyWords(gMergeTcBound.deviceBounds, gMergeTcBound.boundsArray, index, MERGE_BOUNDS_BYTES,
+                           MERGE_BOUNDS_WORDS);
+            // The transform cache covers only shape element IDs; an aggregate's can lie past its end.
+            if (index < gMergeTcBound.numTransforms)
+                mergeCopyWords(gMergeTcBound.deviceTransforms, gMergeTcBound.transformsArray, index,
+                               MERGE_TRANSFORM_BYTES, MERGE_TRANSFORM_WORDS);
         }
     }
 }

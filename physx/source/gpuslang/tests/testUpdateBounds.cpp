@@ -39,10 +39,9 @@
 // 256 x 256), plus a 2-block variant that executes the grid-stride wrap.
 // setRigidDynamicGlobalPose stays on the bound-buffer harness.
 //
-// mergeTransformCacheAndBoundArrayChanges (P9.95, the direct-GPU API's
-// between-steps merge) is verified bitwise against a literal transcription of
-// updateTransformAndBoundArray.cu:52-73 in the real PhysX types, through the
-// framework (updateBounds_mergeTcBound) and through PxgCudaShim with pinned
+// mergeTransformCacheAndBoundArrayChanges (the direct-GPU API's between-steps
+// merge) is verified bitwise against a transcription of the 5.13 kernel in
+// updateTransformAndBoundArray.cu, through the framework (updateBounds_mergeTcBound) and through PxgCudaShim with pinned
 // host arrays (updateBounds_mergeTcBound_pinned).
 
 #include "pxgTestFramework.h"
@@ -53,6 +52,9 @@
 #include "PxNodeIndex.h" // completes PxNodeIndex for the engine desc header
 #include "PxgSimulationCoreDesc.h"
 #include "PxgArticulation.h"
+#include "PxgShapeSim.h"        // the merge kernel's pose sources: strides only
+#include "PxgBodySim.h"
+#include "PxgConvexConvexShape.h"
 #include "PxgAABBManager.h"
 #include "PxgBoundTransformUpdate.h" // P9.95: the merge kernel's record (5.12 renamed it from PxBoundTransformUpdate)
 #include "PxsTransformCache.h"  // P9.95: PxsCachedTransform
@@ -2144,103 +2146,132 @@ PXG_TEST(updateBounds_changedAABBMgrHandles)
 }
 
 // ---------------------------------------------------------------------------
-// mergeTransformCacheAndBoundArrayChanges (P9.95): the direct-GPU API's
-// between-steps merge of new / re-inserted shapes, on the ENGINE launch ABI.
+// mergeTransformCacheAndBoundArrayChanges: the direct-GPU API's between-steps
+// merge of new / re-inserted elements, on the ENGINE launch ABI (5.13).
 // ---------------------------------------------------------------------------
 
 static_assert(sizeof(physx::PxBounds3) == 24u, "PxBounds3 stride");
 static_assert(sizeof(physx::PxsCachedTransform) == 32u, "PxsCachedTransform stride");
 static_assert(offsetof(physx::PxsCachedTransform, flags) == 28u, "PxsCachedTransform::flags @28");
-static_assert(sizeof(physx::PxgBoundTransformUpdate) == 8u, "PxgBoundTransformUpdate stride");
-static_assert(offsetof(physx::PxgBoundTransformUpdate, indexFrom) == 4u, "PxgBoundTransformUpdate::indexFrom @4");
+static_assert(sizeof(physx::PxgBoundTransformUpdate) == 4u, "PxgBoundTransformUpdate stride");
+static_assert(sizeof(physx::PxgShapeSim) == sizeof(ShapeSim), "PxgShapeSim stride");
+static_assert(sizeof(physx::PxgBodySim) == sizeof(BodySim), "PxgBodySim stride");
+static_assert(sizeof(physx::PxgShape) == sizeof(Shape), "PxgShape stride");
 
 // The push block = the host pack of PxgSimulationController::mergeBoundsAndTransformsChanges.
-// 5.12 inserted the PxgUpdateActorDataDesc* as argument #2.
 struct MergeTcBoundPush
 {
-    uint64_t deviceBounds, deviceTransforms, updateActorDesc, boundsArray, transformsArray, changes;
-    uint32_t numChanges, pad;
+    uint64_t deviceBounds, deviceTransforms, boundsArray, transformsArray;
+    uint32_t numTransforms, pad0;
+    uint64_t changes;
+    uint32_t numChanges, pad1;
+    uint64_t shapeSims, bodySims, articulations, shapes;
 };
-static_assert(sizeof(MergeTcBoundPush) == 56u, "blob = pxgKernelAbiPushSize({8,8,8,8,8,8,4})");
-static_assert(offsetof(physx::PxgUpdateActorDataDesc, mUpdated) == 48u, "PxgUpdateActorDataDesc::mUpdated @48");
+static_assert(sizeof(MergeTcBoundPush) == 88u, "blob = pxgKernelAbiPushSize({8,8,8,8,4,8,4,8,8,8,8})");
+static_assert(offsetof(MergeTcBoundPush, changes) == 40u && offsetof(MergeTcBoundPush, shapeSims) == 56u,
+              "mergeBoundsAndTransformsChanges host pack offsets");
 
 static const char* const MTC_SPV = "updateBounds.spv";
 static const char* const MTC_KERNEL = "mergeTransformCacheAndBoundArrayChanges";
-static const uint32_t MTC_BLOCK = 256u;   // PxgSimulationCoreKernelIndices.h:44
-static const uint32_t MTC_SLOTS = 1024u;  // live slots per array
-// A poisoned tail of as many slots again, inside the compared images: a mutant with a
-// wrong stride then writes into a COMPARED region instead of faulting or corrupting
-// the harness.
+static const uint32_t MTC_BLOCK = 256u;   // PxgSimulationCoreKernelBlockDim::MERGE_TRANSFORMCACHE_AND_BOUNDARRAY_CHANGES
+static const uint32_t MTC_SLOTS = 1024u;  // shape element IDs = the transform cache's size
+// As many slots again, inside the compared images.  The first of them are the aggregates'
+// element IDs: they have bounds, but lie past the transform cache's end.  The rest is a
+// poisoned tail, so a mutant with a wrong stride writes into a COMPARED region instead of
+// faulting.
 static const uint32_t MTC_ALL = 2u * MTC_SLOTS;
-static const uint32_t MTC_NEW = 0x80000000u;   // indexFrom's MSB: copy from the CPU arrays
-// The tail trap: record [numChanges], one past the last real record.  Slot 1000 is
-// never an indexTo and never a source, so a lane that reads the trap shows up there.
-static const uint32_t MTC_TRAP_TO = 1000u;
-static const uint32_t MTC_TRAP_FROM = 600u;
+static const uint32_t MTC_AGGS = 128u;    // aggregate element IDs [MTC_SLOTS, MTC_SLOTS + MTC_AGGS)
+static const uint32_t MTC_CPU = physx::PxgBoundTransformUpdate::eCOPY_FROM_CPU;
+static_assert(MTC_CPU == 0x80000000u && physx::PxgBoundTransformUpdate::eKIND_MASK == 0x80000000u &&
+                  physx::PxgBoundTransformUpdate::eINDEX_MASK == 0x7FFFFFFFu &&
+                  physx::PxgBoundTransformUpdate::eCOMPUTE_FROM_GPU_POSE == 0u,
+              "PxgBoundTransformUpdate's kind is the top bit");
+// The tail trap: record [numChanges], one past the last real record.  Slot 1000 is in no
+// real record, so a lane that reads the trap shows up there.
+static const uint32_t MTC_TRAP = 1000u;
 
-// The engine grid (PxgSimulationController.cpp:756-757): ceil(numChanges / 256).
+static const uint32_t MTC_RIGIDS = 24u;   // nodes [0, 24)
+static const uint32_t MTC_ARTS = 3u, MTC_LINKS = 4u;   // nodes [24, 36)
+static const uint32_t MTC_HULLS = 4u;
+
+// The engine grid (PxgSimulationController::mergeBoundsAndTransformsChanges): ceil(numChanges / 256).
 static uint32_t mtcGrid(uint32_t n) { return (n + MTC_BLOCK - 1u) / MTC_BLOCK; }
 
-// updateTransformAndBoundArray.cu:29-57 (5.12), LITERALLY, in the real PhysX types,
-// run over gridDim x 256 threads.  Sequential execution equals every parallel order
-// here because no record set below has a write conflict: every indexTo is unique, no
-// indexTo is a device-to-device source, and every device-to-device indexFrom is
-// unique (the 5.12 mUpdated move zeroes it; see mtcRecords).
-static void refMergeTcBound(physx::PxBounds3* PX_RESTRICT deviceBounds,
-                            physx::PxsCachedTransform* PX_RESTRICT deviceTransforms,
-                            physx::PxU32* PX_RESTRICT updated,   // updateActorDesc->mUpdated
-                            const physx::PxBounds3* PX_RESTRICT boundsArray,
-                            const physx::PxsCachedTransform* PX_RESTRICT transformsArray,
-                            const physx::PxgBoundTransformUpdate* PX_RESTRICT changes,
-                            const physx::PxU32 numChanges, uint32_t gridDim)
+struct MtcWorld
 {
-    for (uint32_t blockIdx = 0; blockIdx < gridDim; ++blockIdx)
-        for (uint32_t threadIdx = 0; threadIdx < MTC_BLOCK; ++threadIdx)
-        {
-            int idx = int(blockIdx * MTC_BLOCK + threadIdx);
-            if (idx < numChanges) {
-                physx::PxU32 indexTo = changes[idx].indexTo;
-                physx::PxU32 indexFrom = changes[idx].indexFrom & 0x7FFFFFFF;
-                bool isNew = (changes[idx].indexFrom & (1U << 31)) != 0;
-                if (isNew) {
-                    deviceBounds[indexTo] = boundsArray[indexFrom];
-                    deviceTransforms[indexTo] = transformsArray[indexFrom];
-                } else {
-                    deviceBounds[indexTo] = deviceBounds[indexFrom];
-                    deviceTransforms[indexTo] = deviceTransforms[indexFrom];
-                    updated[indexTo] = updated[indexFrom];
-                    updated[indexFrom] = 0;
-                }
-            }
-        }
-}
+    std::vector<Bounds3> devBounds, cpuBounds;
+    std::vector<CachedTransform> devXf, cpuXf;
+    std::vector<uint32_t> changes;   // PxgBoundTransformUpdate: numChanges real records + the tail trap
+    uint32_t numChanges = 0;
+    uint32_t numTransforms = 0;
+    // the pose sources
+    std::vector<ShapeSim> shapeSims;
+    std::vector<BodySim> bodySims;
+    std::vector<TransformV> linkB2W, linkB2A;   // [articulation * MTC_LINKS + link]
+    std::vector<Shape> shapes;                  // hullOrMeshOffset = byte offset within geometryBlob
+    std::vector<uint32_t> geometryBlob;
+};
 
 // The wrong spellings the discrimination twins run (host only, never the oracle).
-enum class MtcTwin { AlwaysCpu, AlwaysDevice, SwapToFrom, NoFlags, LeNoClamp, NoUpdatedMove };
-
-static void twinMergeTcBound(MtcTwin t, physx::PxBounds3* deviceBounds, physx::PxsCachedTransform* deviceTransforms,
-                             physx::PxU32* updated, const physx::PxBounds3* boundsArray, const physx::PxsCachedTransform* transformsArray,
-                             const physx::PxgBoundTransformUpdate* changes, physx::PxU32 numChanges, uint32_t gridDim)
+enum class MtcTwin
 {
-    for (uint32_t i = 0; i < gridDim * MTC_BLOCK; ++i)
+    None, NoNumTransforms, AlwaysCpu, BodylessNotSkipped, LinkAsRigid, LinkZero, NoBody2Actor, BoundsAlways,
+    BoundsWithoutSq, FlagsKept, LeNoClamp
+};
+
+// getShapeAbsPose() in updateTransformAndBoundArray.cu
+static TransformV refShapeAbsPose(const MtcWorld& w, const ShapeSim& shapeSim, MtcTwin t)
+{
+    uint32_t node = uint32_t(shapeSim.bodySimIndex);
+    if (node == PX_INVALID_NODE) node = 0u;   // only the BodylessNotSkipped twin gets here
+    const uint32_t linkWord = uint32_t(shapeSim.bodySimIndex >> 32);
+    const BodySim& bodySim = w.bodySims[node];
+    if ((linkWord & 1u) && t != MtcTwin::LinkAsRigid)
     {
-        // LeNoClamp: a `<=` guard with no clamp reads the record one past the end.
-        if (!(t == MtcTwin::LeNoClamp ? i <= numChanges : i < numChanges))
+        const uint32_t linkId = (t == MtcTwin::LinkZero) ? 0u : linkWord >> 1;
+        const uint32_t k = bodySim.articulationRemapId * MTC_LINKS + linkId;
+        return getAbsPose(w.linkB2W[k], TransformV(shapeSim.transform), w.linkB2A[k]);
+    }
+    const Float4& wp = bodySim.body2World.p;
+    const Float4& ap = bodySim.body2Actor_maxImpulseW.p;
+    const TransformV body2World(QuatV(bodySim.body2World.q), Vec3(wp.x, wp.y, wp.z));
+    const TransformV body2Actor(QuatV(bodySim.body2Actor_maxImpulseW.q), Vec3(ap.x, ap.y, ap.z));
+    if (t == MtcTwin::NoBody2Actor) return body2World.transform(TransformV(shapeSim.transform));
+    return getAbsPose(body2World, TransformV(shapeSim.transform), body2Actor);
+}
+
+// mergeTransformCacheAndBoundArrayChanges in updateTransformAndBoundArray.cu, run over
+// gridDim x 256 threads.  Sequential execution equals every parallel order, because the
+// records' indices are unique and no record reads what another one writes.
+static void refMergeTcBound(MtcWorld& w, uint32_t gridDim, MtcTwin t = MtcTwin::None)
+{
+    for (uint32_t idx = 0; idx < gridDim * MTC_BLOCK; ++idx)
+    {
+        if (!(t == MtcTwin::LeNoClamp ? idx <= w.numChanges : idx < w.numChanges))
             continue;
-        physx::PxU32 indexTo = changes[i].indexTo;
-        physx::PxU32 indexFrom = changes[i].indexFrom & 0x7FFFFFFFu;
-        bool isNew = (changes[i].indexFrom & MTC_NEW) != 0u;
-        if (t == MtcTwin::SwapToFrom) std::swap(indexTo, indexFrom);
-        if (t == MtcTwin::AlwaysCpu) isNew = true;
-        if (t == MtcTwin::AlwaysDevice) isNew = false;
-        const physx::PxU32 oldFlags = deviceTransforms[indexTo].flags;
-        deviceBounds[indexTo] = isNew ? boundsArray[indexFrom] : deviceBounds[indexFrom];
-        deviceTransforms[indexTo] = isNew ? transformsArray[indexFrom] : deviceTransforms[indexFrom];
-        if (t == MtcTwin::NoFlags) deviceTransforms[indexTo].flags = oldFlags;
-        if (!isNew && t != MtcTwin::NoUpdatedMove)
+        const uint32_t index = w.changes[idx] & physx::PxgBoundTransformUpdate::eINDEX_MASK;
+        const uint32_t kind = w.changes[idx] & physx::PxgBoundTransformUpdate::eKIND_MASK;
+        if (kind == physx::PxgBoundTransformUpdate::eCOMPUTE_FROM_GPU_POSE && t != MtcTwin::AlwaysCpu)
         {
-            updated[indexTo] = updated[indexFrom];
-            updated[indexFrom] = 0;
+            const ShapeSim& shapeSim = w.shapeSims[index];
+            if (uint32_t(shapeSim.bodySimIndex) != PX_INVALID_NODE || t == MtcTwin::BodylessNotSkipped)
+            {
+                const uint32_t mask = eSIMULATION_SHAPE | eTRIGGER_SHAPE |
+                                      (t == MtcTwin::BoundsWithoutSq ? 0u : uint32_t(eSCENE_QUERY_SHAPE));
+                const bool isBPOrSq = (shapeSim.shapeFlags & mask) != 0u || t == MtcTwin::BoundsAlways;
+                // updateCacheAndBound()
+                const TransformV absPos = refShapeAbsPose(w, shapeSim, t);
+                w.devXf[index].transform = absPos.toTransform28();
+                if (t != MtcTwin::FlagsKept) w.devXf[index].flags = 0u;
+                if (isBPOrSq)
+                    refUpdateBounds(shapeSim, w.shapes, w.geometryBlob, absPos, w.devBounds[index]);
+            }
+        }
+        else
+        {
+            w.devBounds[index] = w.cpuBounds[index];
+            if (index < w.numTransforms || t == MtcTwin::NoNumTransforms)
+                w.devXf[index] = w.cpuXf[index];
         }
     }
 }
@@ -2262,23 +2293,20 @@ static uint32_t mtcWord(uint32_t tag, uint32_t slot, uint32_t w, bool transform)
     return (tag << 28) | (slot << 4) | (transform ? 8u + w : w);
 }
 
-struct MtcWorld
+// What a slot's shape sim is, by slot % 8: four in eight belong to a rigid body, two to an
+// articulation link, one has no body, and one is a rigid body's shape without any of the
+// three flags (its transform is cached, its bounds are not computed).
+enum MtcClass : uint32_t { eMTC_RIGID, eMTC_LINK, eMTC_BODYLESS, eMTC_NOFLAGS, eMTC_NB_CLASSES };
+static MtcClass mtcClass(uint32_t slot)
 {
-    std::vector<physx::PxBounds3> devBounds, cpuBounds;
-    std::vector<physx::PxsCachedTransform> devXf, cpuXf;
-    std::vector<physx::PxU32> updated;                     // updateActorDesc->mUpdated, per shape slot
-    std::vector<physx::PxgBoundTransformUpdate> changes;   // numChanges real records + the tail trap
-    uint32_t numChanges = 0;
-};
+    const uint32_t k = slot % 8u;
+    return k < 4u ? eMTC_RIGID : k < 6u ? eMTC_LINK : k == 6u ? eMTC_BODYLESS : eMTC_NOFLAGS;
+}
 
-static void mtcFill(MtcWorld& w)
+static void mtcFill(MtcWorld& w, std::mt19937& rng)
 {
     w.devBounds.resize(MTC_ALL); w.cpuBounds.resize(MTC_ALL);
     w.devXf.resize(MTC_ALL); w.cpuXf.resize(MTC_ALL);
-    // mUpdated: a unique non-zero pattern per slot (the engine stores 0 / 1; any
-    // word must move as is), so a lost move, a lost clear or a wrong slot shows
-    w.updated.resize(MTC_ALL);
-    for (uint32_t slot = 0; slot < MTC_ALL; ++slot) w.updated[slot] = 0xE0000000u | (slot << 4) | 7u;
     for (uint32_t slot = 0; slot < MTC_ALL; ++slot)
     {
         uint32_t b[6], x[8];
@@ -2289,53 +2317,123 @@ static void mtcFill(MtcWorld& w)
         for (uint32_t k = 0; k < 8u; ++k) x[k] = mtcWord(0xCu, slot, k, true);
         std::memcpy(&w.cpuBounds[slot], b, 24); std::memcpy(&w.cpuXf[slot], x, 32);
     }
+
+    std::uniform_real_distribution<float> unit(0.f, 1.f), sym(-10.f, 10.f);
+
+    // bodies: every pose, the links' body sims included, is distinct, and body2Actor is
+    // never the identity
+    w.bodySims.resize(MTC_RIGIDS + MTC_ARTS * MTC_LINKS);
+    std::memset(w.bodySims.data(), 0, w.bodySims.size() * sizeof(BodySim));
+    for (BodySim& b : w.bodySims)
+    {
+        b.body2World.q = randomQuat(rng).toFloat4();
+        b.body2World.p = Float4{ sym(rng), sym(rng), sym(rng), 0.f };
+        b.body2Actor_maxImpulseW.q = randomQuat(rng).toFloat4();
+        b.body2Actor_maxImpulseW.p = Float4{ sym(rng) * 0.1f, sym(rng) * 0.1f, sym(rng) * 0.1f, 7.f };
+    }
+    // the remap id is not the articulation's position among the nodes
+    for (uint32_t a = 0; a < MTC_ARTS; ++a)
+        for (uint32_t l = 0; l < MTC_LINKS; ++l)
+            w.bodySims[MTC_RIGIDS + a * MTC_LINKS + l].articulationRemapId = MTC_ARTS - 1u - a;
+    for (uint32_t k = 0; k < MTC_ARTS * MTC_LINKS; ++k)
+    {
+        w.linkB2W.push_back(TransformV(randomQuat(rng), Vec3(sym(rng), sym(rng), sym(rng))));
+        w.linkB2A.push_back(TransformV(randomQuat(rng), Vec3(sym(rng) * 0.1f, sym(rng) * 0.1f, sym(rng) * 0.1f)));
+    }
+
+    // convex hulls: a 48-byte header (vertex count in bits [8,16) of the word at byte 16)
+    // and the float4 vertices; every second hull has a mesh scale
+    w.shapes.resize(MTC_HULLS);
+    std::memset(w.shapes.data(), 0, w.shapes.size() * sizeof(Shape));
+    for (uint32_t h = 0; h < MTC_HULLS; ++h)
+    {
+        const uint32_t base = uint32_t(w.geometryBlob.size()), nbVerts = 8u + 5u * h;
+        w.geometryBlob.resize(base + 12u + nbVerts * 4u, 0u);
+        w.geometryBlob[base + 4u] = nbVerts << 8;
+        for (uint32_t v = 0; v < nbVerts; ++v)
+        {
+            const float p[3] = { sym(rng) * 0.1f, sym(rng) * 0.1f, sym(rng) * 0.1f };
+            std::memcpy(&w.geometryBlob[base + 12u + v * 4u], p, 12);
+        }
+        Shape& s = w.shapes[h];
+        s.scale = (h & 1u) ? Float3{ 0.5f + unit(rng), 0.5f + unit(rng), 0.5f + unit(rng) } : Float3{ 1.f, 1.f, 1.f };
+        s.scaleRotation = (h & 1u) ? randomQuat(rng).toQuat() : Quat{ 0.f, 0.f, 0.f, 1.f };
+        s.hullOrMeshOffset = uint64_t(base) * 4u;
+        s.type = eCONVEXMESH;
+    }
+
+    // shape sims
+    static const uint16_t FLAGS[4] = { eSIMULATION_SHAPE, eSCENE_QUERY_SHAPE, eTRIGGER_SHAPE,
+                                       eSIMULATION_SHAPE | eSCENE_QUERY_SHAPE };
+    static const uint16_t TYPES[5] = { eSPHERE, eCAPSULE, eBOX, eCONVEXMESH, 6u /* transformFast */ };
+    w.shapeSims.resize(MTC_ALL);
+    std::memset(w.shapeSims.data(), 0, w.shapeSims.size() * sizeof(ShapeSim));
+    for (uint32_t slot = 0; slot < MTC_ALL; ++slot)
+    {
+        ShapeSim& s = w.shapeSims[slot];
+        s.transform.q = randomQuat(rng).toQuat();
+        s.transform.p = Float3{ sym(rng) * 0.2f, sym(rng) * 0.2f, sym(rng) * 0.2f };
+        const float r = 0.2f + unit(rng), hh = 0.2f + unit(rng), y = 0.2f + unit(rng), z = 0.2f + unit(rng);
+        s.shapeType = TYPES[rng() % 5u];
+        s.localBoundsMax = s.shapeType == eSPHERE    ? Float3{ r, r, r }
+                           : s.shapeType == eCAPSULE ? Float3{ hh + r, r, r }
+                                                     : Float3{ hh, y, z };
+        s.localBoundsMin = Float3{ -s.localBoundsMax.x, -s.localBoundsMax.y, -s.localBoundsMax.z };
+        s.hullDataIndex = s.shapeType == eCONVEXMESH ? rng() % MTC_HULLS : 0xFFFFFFFFu;
+        const MtcClass c = mtcClass(slot);
+        s.shapeFlags = c == eMTC_NOFLAGS ? uint16_t(0) : FLAGS[(slot / 8u) % 4u];
+        if (c == eMTC_LINK)
+        {
+            const uint32_t a = rng() % MTC_ARTS, l = rng() % MTC_LINKS;
+            s.bodySimIndex = makeNodeIndex(MTC_RIGIDS + a * MTC_LINKS + l, l, true);
+        }
+        else
+            s.bodySimIndex = makeNodeIndex(c == eMTC_BODYLESS ? PX_INVALID_NODE : rng() % MTC_RIGIDS);
+    }
 }
 
-// nSame isNew records with from == to (PxgBoundsArray::updateBounds / setBounds for a
-// new shape), nDiff isNew with from != to (legal for the kernel; it separates the two
-// source arrays), nDev device-to-device (reinsertBroadPhase's {new id, old id}).
-//   indexTo: unique, from [0,512) U {1023}; 1000 never.
-//   device-to-device indexFrom: unique, [512,1023) \ {1000} -- disjoint from every indexTo.
-//   isNew indexFrom: anything in [0,1024) (a CPU slot is never written).
-// Required, when the class exists: an isNew record to 0 / from 0 (raw word 0x80000000,
-// the one a mask that reads it as "from 0, not new" gets wrong), and an isNew record
-// to 1023 whose from is 0 as well.
-static std::vector<physx::PxgBoundTransformUpdate> mtcRecords(std::mt19937& rng, uint32_t nSame, uint32_t nDiff,
-                                                             uint32_t nDev)
+// The three kinds of record, all with unique indices:
+//   nGpu  eCOMPUTE_FROM_GPU_POSE for a shape element;
+//   nCpu  eCOPY_FROM_CPU for a shape element (whatever its shape sim is);
+//   nAgg  eCOPY_FROM_CPU for an aggregate, index >= MTC_SLOTS.
+// The edges are always there when the class exists: raw word 0 (GPU pose, element 0),
+// index MTC_SLOTS - 1 (the last cached transform) and MTC_SLOTS (the first without one).
+static std::vector<uint32_t> mtcRecords(std::mt19937& rng, uint32_t nGpu, uint32_t nCpu, uint32_t nAgg)
 {
-    const uint32_t n = nSame + nDiff + nDev;
-    std::vector<uint32_t> pool;
-    for (uint32_t t = 1; t < 512u; ++t) pool.push_back(t);
+    std::vector<uint32_t> pool, aggs, r;
+    for (uint32_t i = 1; i < MTC_SLOTS - 1u; ++i)
+        if (i != MTC_TRAP) pool.push_back(i);
+    for (uint32_t i = 1; i < MTC_AGGS; ++i) aggs.push_back(MTC_SLOTS + i);
     std::shuffle(pool.begin(), pool.end(), rng);
-    size_t next = 0;
-    auto takeTo = [&]() { return pool[next++]; };
-    std::uniform_int_distribution<uint32_t> anySlot(0u, MTC_SLOTS - 1u);
-    // device-to-device sources: unique (5.12 zeroes mUpdated[indexFrom], so a shared
-    // source would make the result depend on the lane order)
-    std::vector<uint32_t> devFromPool;
-    for (uint32_t f = 512u; f < 1023u; ++f)
-        if (f != MTC_TRAP_TO) devFromPool.push_back(f);
-    std::shuffle(devFromPool.begin(), devFromPool.end(), rng);
-
-    std::vector<physx::PxgBoundTransformUpdate> r;
-    for (uint32_t i = 0; i < nSame; ++i)
+    std::shuffle(aggs.begin(), aggs.end(), rng);
+    for (uint32_t i = 0; i < nGpu; ++i)
     {
-        const uint32_t to = (i == 0u) ? 0u : takeTo();
-        r.push_back({ to, to | MTC_NEW });
+        r.push_back(i == 0u ? 0u : pool.back());
+        if (i) pool.pop_back();
     }
-    for (uint32_t i = 0; i < nDiff; ++i)
+    for (uint32_t i = 0; i < nCpu; ++i)
     {
-        const uint32_t to = (i == 0u) ? 1023u : takeTo();
-        uint32_t from = (i == 0u) ? 0u : anySlot(rng);
-        while (from == to) from = anySlot(rng);
-        r.push_back({ to, from | MTC_NEW });
+        r.push_back((i == 0u ? MTC_SLOTS - 1u : pool.back()) | MTC_CPU);
+        if (i) pool.pop_back();
     }
-    for (uint32_t i = 0; i < nDev; ++i)
-        r.push_back({ takeTo(), devFromPool[i] });
+    for (uint32_t i = 0; i < nAgg; ++i)
+        r.push_back((i == 0u ? MTC_SLOTS : aggs[i - 1u]) | MTC_CPU);
     std::shuffle(r.begin(), r.end(), rng);
-    PXG_CHECK_MSG(r.size() == n, "record count");
-    r.push_back({ MTC_TRAP_TO, MTC_TRAP_FROM | MTC_NEW });   // the tail trap, at [numChanges]
+    r.push_back(MTC_TRAP | MTC_CPU);   // the tail trap, at [numChanges]
     return r;
+}
+
+struct MtcLaunch { const char* name; uint32_t nGpu, nCpu, nAgg, numTransforms; };
+
+static MtcWorld mtcMakeWorld(const MtcLaunch& L, std::mt19937& rng)
+{
+    MtcWorld w;
+    mtcFill(w, rng);
+    w.changes = mtcRecords(rng, L.nGpu, L.nCpu, L.nAgg);
+    w.numChanges = L.nGpu + L.nCpu + L.nAgg;
+    w.numTransforms = L.numTransforms;
+    PXG_CHECK_MSG(w.changes.size() == w.numChanges + 1u, "%s: record count", L.name);
+    return w;
 }
 
 template <typename T>
@@ -2362,37 +2460,58 @@ static uint32_t mtcCompare(const char* what, const char* array, const std::vecto
 static MtcWorld mtcExpected(const MtcWorld& w)
 {
     MtcWorld e = w;
-    refMergeTcBound(e.devBounds.data(), e.devXf.data(), e.updated.data(), e.cpuBounds.data(), e.cpuXf.data(), e.changes.data(),
-                    w.numChanges, mtcGrid(w.numChanges));
+    refMergeTcBound(e, mtcGrid(w.numChanges));
     return e;
 }
 
-// The oracle must itself be a bit-exact move: every record's destination equals its
-// source word for word (this is what proves the host copy keeps the sNaN payload,
-// -0 and the denormal), and the copied words include each payload at least once.
+// The expected image itself, stated per record: a CPU copy is a bit-exact move (this is
+// what proves the host copy keeps the sNaN payload, -0 and the denormal) of the bounds
+// and, below numTransforms only, of the transform; a bodyless element and every slot
+// without a record keep the device's words.
 static void mtcCheckOracle(const char* what, const MtcWorld& w, const MtcWorld& e)
 {
-    uint32_t moved[6] = { 0, 0, 0, 0, 0, 0 }, bad = 0;
+    uint32_t moved[6] = { 0, 0, 0, 0, 0, 0 }, bad = 0, classes[eMTC_NB_CLASSES] = { 0, 0, 0, 0 };
+    std::vector<bool> written(MTC_ALL, false);
     for (uint32_t i = 0; i < w.numChanges; ++i)
     {
-        const uint32_t to = w.changes[i].indexTo, from = w.changes[i].indexFrom & 0x7FFFFFFFu;
-        const bool isNew = (w.changes[i].indexFrom & MTC_NEW) != 0u;
-        uint32_t src[14], dst[14];
-        std::memcpy(src, isNew ? &w.cpuBounds[from] : &w.devBounds[from], 24);
-        std::memcpy(src + 6, isNew ? &w.cpuXf[from] : &w.devXf[from], 32);
-        std::memcpy(dst, &e.devBounds[to], 24);
-        std::memcpy(dst + 6, &e.devXf[to], 32);
-        for (uint32_t k = 0; k < 14u; ++k)
+        const uint32_t index = w.changes[i] & 0x7FFFFFFFu;
+        PXG_CHECK_MSG(!written[index], "%s: two records for element %u", what, index);
+        written[index] = true;
+        if (w.changes[i] & MTC_CPU)
         {
-            if (src[k] != dst[k]) ++bad;
-            for (uint32_t p = 0; p < 6u; ++p)
-                if (k != 13u && src[k] == MTC_PAYLOAD[p]) ++moved[p];
+            const bool hasTransform = index < w.numTransforms;
+            uint32_t src[14], dst[14];
+            std::memcpy(src, &w.cpuBounds[index], 24);
+            std::memcpy(src + 6, hasTransform ? &w.cpuXf[index] : &w.devXf[index], 32);
+            std::memcpy(dst, &e.devBounds[index], 24);
+            std::memcpy(dst + 6, &e.devXf[index], 32);
+            for (uint32_t k = 0; k < 14u; ++k)
+            {
+                bad += src[k] != dst[k];
+                for (uint32_t p = 0; p < 6u; ++p)
+                    if (k != 13u && (k < 6u || hasTransform) && src[k] == MTC_PAYLOAD[p]) ++moved[p];
+            }
+            continue;
         }
+        const MtcClass c = mtcClass(index);
+        ++classes[c];
+        const bool sameBounds = std::memcmp(&w.devBounds[index], &e.devBounds[index], 24) == 0;
+        const bool sameXf = std::memcmp(&w.devXf[index], &e.devXf[index], 32) == 0;
+        bad += sameXf != (c == eMTC_BODYLESS);
+        bad += sameBounds != (c == eMTC_BODYLESS || c == eMTC_NOFLAGS);
     }
-    PXG_CHECK_MSG(bad == 0, "%s: the host oracle changed %u copied words (it must be a bit-exact move)", what, bad);
+    for (uint32_t slot = 0; slot < MTC_ALL; ++slot)
+        if (!written[slot])
+            bad += std::memcmp(&w.devBounds[slot], &e.devBounds[slot], 24) != 0 ||
+                   std::memcmp(&w.devXf[slot], &e.devXf[slot], 32) != 0;
+    PXG_CHECK_MSG(bad == 0, "%s: the host oracle's image is wrong in %u places", what, bad);
     if (w.numChanges >= 100u)
+    {
         for (uint32_t p = 0; p < 6u; ++p)
             PXG_CHECK_MSG(moved[p] > 0u, "%s: payload 0x%08x is never copied", what, MTC_PAYLOAD[p]);
+        for (uint32_t c = 0; c < eMTC_NB_CLASSES; ++c)
+            PXG_CHECK_MSG(classes[c] > 0u, "%s: no GPU-pose record of class %u", what, c);
+    }
 }
 
 static uint32_t mtcCompareWorld(const char* what, const MtcWorld& got, const MtcWorld& want)
@@ -2402,97 +2521,123 @@ static uint32_t mtcCompareWorld(const char* what, const MtcWorld& got, const Mtc
     bad += mtcCompare(what, "device transforms", mtcWords(got.devXf), mtcWords(want.devXf), 8u);
     bad += mtcCompare(what, "CPU bounds", mtcWords(got.cpuBounds), mtcWords(want.cpuBounds), 6u);
     bad += mtcCompare(what, "CPU transforms", mtcWords(got.cpuXf), mtcWords(want.cpuXf), 8u);
-    bad += mtcCompare(what, "changes", mtcWords(got.changes), mtcWords(want.changes), 2u);
-    bad += mtcCompare(what, "updated", got.updated, want.updated, 1u);
+    bad += mtcCompare(what, "changes", got.changes, want.changes, 1u);
     return bad;
 }
 
-// mergeTransformCacheAndBoundArrayChanges through the framework: one 56-byte push
-// block packed in the order of PxgSimulationController.cpp:752-754, every array a
-// device buffer.  Three launches at the engine's grid ceil(n / 256):
+// The PxgShape pool with the hulls' device addresses, and the raw PxgArticulation pool:
+// 0xEE background, the two link transform pointers at the engine's field offsets.
+static std::vector<Shape> mtcDeviceShapes(const MtcWorld& w, uint64_t blobAddr)
+{
+    std::vector<Shape> s = w.shapes;
+    for (Shape& x : s) x.hullOrMeshOffset += blobAddr;
+    return s;
+}
+static std::vector<uint8_t> mtcArticulations(uint64_t b2wAddr, uint64_t b2aAddr)
+{
+    std::vector<uint8_t> pool(MTC_ARTS * sizeof(physx::PxgArticulation), 0xEE);
+    for (uint32_t a = 0; a < MTC_ARTS; ++a)
+    {
+        const uint64_t off = uint64_t(a) * MTC_LINKS * sizeof(Transform28), b2w = b2wAddr + off, b2a = b2aAddr + off;
+        uint8_t* base = pool.data() + a * sizeof(physx::PxgArticulation);
+        std::memcpy(base + offsetof(physx::PxgArticulation, linkBody2Worlds), &b2w, 8);
+        std::memcpy(base + offsetof(physx::PxgArticulation, linkBody2Actors), &b2a, 8);
+    }
+    return pool;
+}
+static std::vector<Transform28> mtcTransforms(const std::vector<TransformV>& v)
+{
+    std::vector<Transform28> t;
+    for (const TransformV& x : v) t.push_back(x.toTransform28());
+    return t;
+}
+
+// mergeTransformCacheAndBoundArrayChanges through the framework: one 88-byte push block,
+// every array a device buffer.  Four launches at the engine's grid ceil(n / 256):
 //   L1  n = 300  grid 2, the second workgroup partly filled (lanes 300..511 idle);
 //   L2  n = 256  grid 1, exactly full;
-//   L3  n = 1    grid 1, the scene's lane-D shape (one device-to-device record).
+//   L3  n = 1    grid 1, one GPU-pose record;
+//   L4  n = 6    numTransforms 0, a scene without shapes: only aggregates, bounds only.
 // Each compares every word of all five arrays (device arrays INCLUDING their poisoned
-// tails, the CPU arrays and the records, which must be unchanged) against the literal
-// oracle above.  Before the GPU runs, five wrong spellings are run on the host over
-// L1's data and each must change at least one word: proof that the data can see them.
+// tails, the CPU arrays and the records, which must be unchanged) against the oracle
+// above.  Before the GPU runs, the wrong spellings are run on the host over L1's data and
+// each must change at least one word: proof that the data can see them.
 PXG_TEST(updateBounds_mergeTcBound)
 {
     PxgSlangComputeDevice* dev = testDevice();
     std::mt19937 rng(9501u);
 
-    struct Launch { const char* name; uint32_t nSame, nDiff, nDev; };
-    const Launch launches[3] = { { "L1 n=300", 100u, 60u, 140u },
-                                 { "L2 n=256", 80u, 50u, 126u },
-                                 { "L3 n=1", 0u, 0u, 1u } };
+    const MtcLaunch launches[4] = { { "L1 n=300", 160u, 100u, 40u, MTC_SLOTS },
+                                    { "L2 n=256", 140u, 86u, 30u, MTC_SLOTS },
+                                    { "L3 n=1", 1u, 0u, 0u, MTC_SLOTS },
+                                    { "L4 no transforms", 0u, 0u, 6u, 0u } };
 
     Kernel k(MTC_SPV, MTC_KERNEL, {}, uint32_t(sizeof(MergeTcBoundPush)));
-    for (const Launch& L : launches)
+    for (const MtcLaunch& L : launches)
     {
-        MtcWorld w;
-        mtcFill(w);
-        w.changes = mtcRecords(rng, L.nSame, L.nDiff, L.nDev);
-        w.numChanges = L.nSame + L.nDiff + L.nDev;
+        const MtcWorld w = mtcMakeWorld(L, rng);
         const MtcWorld e = mtcExpected(w);
         mtcCheckOracle(L.name, w, e);
 
         if (&L == &launches[0])
         {
-            const MtcTwin twins[6] = { MtcTwin::AlwaysCpu, MtcTwin::AlwaysDevice, MtcTwin::SwapToFrom,
-                                       MtcTwin::NoFlags, MtcTwin::LeNoClamp, MtcTwin::NoUpdatedMove };
-            const char* twinNames[6] = { "always-CPU", "always-device", "swapped to/from", "flags not copied",
-                                         "<= without clamp (reads the tail trap)", "5.6.1: mUpdated not moved" };
-            for (uint32_t t = 0; t < 6u; ++t)
+            const struct { MtcTwin twin; const char* name; } twins[] = {
+                { MtcTwin::NoNumTransforms, "an aggregate's transform copied" },
+                { MtcTwin::AlwaysCpu, "GPU-pose records copied from the CPU" },
+                { MtcTwin::BodylessNotSkipped, "element without a body computed" },
+                { MtcTwin::LinkAsRigid, "link posed from its body sim" },
+                { MtcTwin::LinkZero, "link id ignored" },
+                { MtcTwin::NoBody2Actor, "body2Actor ignored" },
+                { MtcTwin::BoundsAlways, "bounds computed without a shape flag" },
+                { MtcTwin::BoundsWithoutSq, "no bounds for a scene-query shape" },
+                { MtcTwin::FlagsKept, "transform flags not cleared" },
+                { MtcTwin::LeNoClamp, "<= without clamp (reads the tail trap)" } };
+            for (const auto& t : twins)
             {
                 MtcWorld m = w;
-                twinMergeTcBound(twins[t], m.devBounds.data(), m.devXf.data(), m.updated.data(), m.cpuBounds.data(),
-                                 m.cpuXf.data(), m.changes.data(), w.numChanges, mtcGrid(w.numChanges));
-                const bool differs = mtcWords(m.devBounds) != mtcWords(e.devBounds) ||
-                                     mtcWords(m.devXf) != mtcWords(e.devXf) || m.updated != e.updated;
-                PXG_CHECK_MSG(differs, "discrimination twin '%s' leaves L1's image unchanged", twinNames[t]);
+                refMergeTcBound(m, mtcGrid(w.numChanges), t.twin);
+                PXG_CHECK_MSG(mtcWords(m.devBounds) != mtcWords(e.devBounds) || mtcWords(m.devXf) != mtcWords(e.devXf),
+                              "discrimination twin '%s' leaves L1's image unchanged", t.name);
             }
         }
 
         std::vector<PxgBufferHandle> all;
         auto mk = [&](auto const& v) { PxgBufferHandle h = createBufferFrom(dev, v); all.push_back(h); return h; };
+        auto addr = [&](PxgBufferHandle h) { return dev->getBufferDeviceAddress(h); };
         const PxgBufferHandle bDevB = mk(w.devBounds), bDevX = mk(w.devXf), bCpuB = mk(w.cpuBounds),
-                              bCpuX = mk(w.cpuXf), bChg = mk(w.changes), bUpd = mk(w.updated);
-        if (!dev->getBufferDeviceAddress(bDevB))
+                              bCpuX = mk(w.cpuXf), bChg = mk(w.changes);
+        if (!addr(bDevB))
         {
             std::printf("  NOTE: no BDA -> skip\n");
             for (PxgBufferHandle h : all) dev->destroyBuffer(h);
             return;
         }
-        // the engine's device copy of PxgUpdateActorDataDesc; only mUpdated is read
-        physx::PxgUpdateActorDataDesc desc;
-        std::memset(&desc, 0, sizeof(desc));
-        desc.mUpdated = reinterpret_cast<physx::PxU32*>(dev->getBufferDeviceAddress(bUpd));
-        std::vector<uint8_t> descBytes(sizeof(desc));
-        std::memcpy(descBytes.data(), &desc, sizeof(desc));
-        const PxgBufferHandle bDesc = mk(descBytes);
         MergeTcBoundPush p = {};
-        p.deviceBounds = dev->getBufferDeviceAddress(bDevB);
-        p.deviceTransforms = dev->getBufferDeviceAddress(bDevX);
-        p.updateActorDesc = dev->getBufferDeviceAddress(bDesc);
-        p.boundsArray = dev->getBufferDeviceAddress(bCpuB);
-        p.transformsArray = dev->getBufferDeviceAddress(bCpuX);
-        p.changes = dev->getBufferDeviceAddress(bChg);
+        p.deviceBounds = addr(bDevB);
+        p.deviceTransforms = addr(bDevX);
+        p.boundsArray = addr(bCpuB);
+        p.transformsArray = addr(bCpuX);
+        p.numTransforms = w.numTransforms;
+        p.changes = addr(bChg);
         p.numChanges = w.numChanges;
+        p.shapeSims = addr(mk(w.shapeSims));
+        p.bodySims = addr(mk(w.bodySims));
+        const uint64_t b2w = addr(mk(mtcTransforms(w.linkB2W))), b2a = addr(mk(mtcTransforms(w.linkB2A)));
+        p.articulations = addr(mk(mtcArticulations(b2w, b2a)));
+        p.shapes = addr(mk(mtcDeviceShapes(w, addr(mk(w.geometryBlob)))));
         k.dispatch(mtcGrid(w.numChanges), {}, p);
         dev->flush();
 
         MtcWorld g;
-        g.devBounds = downloadBuffer<physx::PxBounds3>(dev, bDevB, MTC_ALL);
-        g.devXf = downloadBuffer<physx::PxsCachedTransform>(dev, bDevX, MTC_ALL);
-        g.cpuBounds = downloadBuffer<physx::PxBounds3>(dev, bCpuB, MTC_ALL);
-        g.cpuXf = downloadBuffer<physx::PxsCachedTransform>(dev, bCpuX, MTC_ALL);
-        g.changes = downloadBuffer<physx::PxgBoundTransformUpdate>(dev, bChg, w.changes.size());
-        g.updated = downloadBuffer<physx::PxU32>(dev, bUpd, MTC_ALL);
+        g.devBounds = downloadBuffer<Bounds3>(dev, bDevB, MTC_ALL);
+        g.devXf = downloadBuffer<CachedTransform>(dev, bDevX, MTC_ALL);
+        g.cpuBounds = downloadBuffer<Bounds3>(dev, bCpuB, MTC_ALL);
+        g.cpuXf = downloadBuffer<CachedTransform>(dev, bCpuX, MTC_ALL);
+        g.changes = downloadBuffer<uint32_t>(dev, bChg, w.changes.size());
         for (PxgBufferHandle h : all) dev->destroyBuffer(h);
 
         const uint32_t bad = mtcCompareWorld(L.name, g, e);
-        PXG_CHECK_MSG(bad == 0, "%s (grid %u): %u words differ bitwise from updateTransformAndBoundArray.cu:29-57",
+        PXG_CHECK_MSG(bad == 0, "%s (grid %u): %u words differ bitwise from mergeTransformCacheAndBoundArrayChanges",
                       L.name, mtcGrid(w.numChanges), bad);
     }
 }
@@ -2518,8 +2663,8 @@ PXG_TEST(updateBounds_mergeTcBound_pinned)
 
     const physx::gpuslang::PxgKernelAbiRow* row = physx::gpuslang::pxgFindKernelAbi(MTC_KERNEL);
     const uint32_t rowPush = row ? physx::gpuslang::pxgKernelAbiPushSize(*row) : 0u;
-    PXG_CHECK_MSG(row != nullptr && row->argCount == 7u && rowPush == 56u,
-                  "launch-ABI row {8,8,8,8,8,8,4} -> 56-byte blob (got %u args, %u bytes)",
+    PXG_CHECK_MSG(row != nullptr && row->argCount == 11u && rowPush == 88u,
+                  "launch-ABI row {8,8,8,8,4,8,4,8,8,8,8} -> 88-byte blob (got %u args, %u bytes)",
                   row ? row->argCount : 0u, rowPush);
     PXG_CHECK_MSG(row == nullptr || row->hostPtrMask == 0u,
                   "hostPtrMask must be 0: the host arrays arrive already translated by getMappedDevicePtr");
@@ -2529,88 +2674,84 @@ PXG_TEST(updateBounds_mergeTcBound_pinned)
     PxgCudaShim shim(dev, manifest, 1, &updateBoundsAbiLoader);
     std::mt19937 rng(9502u);
 
-    struct Launch { const char* name; uint32_t nSame, nDiff, nDev; };
-    const Launch launches[2] = { { "pinned n=5", 2u, 1u, 2u }, { "pinned n=257", 90u, 50u, 117u } };
-    for (const Launch& L : launches)
+    const MtcLaunch launches[2] = { { "pinned n=6", 3u, 2u, 1u, MTC_SLOTS },
+                                    { "pinned n=257", 140u, 87u, 30u, MTC_SLOTS } };
+    for (const MtcLaunch& L : launches)
     {
-        MtcWorld w;
-        mtcFill(w);
-        w.changes = mtcRecords(rng, L.nSame, L.nDiff, L.nDev);
-        w.numChanges = L.nSame + L.nDiff + L.nDev;
+        const MtcWorld w = mtcMakeWorld(L, rng);
         const MtcWorld e = mtcExpected(w);
         mtcCheckOracle(L.name, w, e);
 
-        const size_t bBytes = w.cpuBounds.size() * 24u, xBytes = w.cpuXf.size() * 32u, cBytes = w.changes.size() * 8u;
-        const size_t uBytes = w.updated.size() * 4u;
-        PxgDevicePtr dDevB = 0, dDevX = 0, dUpd = 0, dDesc = 0;
+        bool ok = true;
+        std::vector<PxgDevicePtr> device;
+        std::vector<void*> host;
+        auto up = [&](auto const& v) {   // memAlloc + upload
+            const size_t bytes = v.size() * sizeof(v[0]);
+            PxgDevicePtr d = 0;
+            shim.memAlloc(&d, bytes);
+            if (d) { device.push_back(d); shim.memcpyHtoD(d, v.data(), bytes); }
+            ok = ok && d != 0;
+            return d;
+        };
+        auto pin = [&](auto const& v, void*& h) {   // memHostAlloc + fill, returns the device address
+            const size_t bytes = v.size() * sizeof(v[0]);
+            h = nullptr;
+            shim.memHostAlloc(&h, bytes);
+            if (h) { host.push_back(h); std::memcpy(h, v.data(), bytes); }
+            const PxgDevicePtr d = h ? shim.hostGetDevicePointer(h) : 0;
+            ok = ok && d != 0;
+            return d;
+        };
         void* hCpuB = nullptr;
         void* hCpuX = nullptr;
         void* hChg = nullptr;
-        shim.memAlloc(&dDevB, bBytes);
-        shim.memAlloc(&dDevX, xBytes);
-        shim.memAlloc(&dUpd, uBytes);
-        shim.memAlloc(&dDesc, sizeof(physx::PxgUpdateActorDataDesc));
-        shim.memHostAlloc(&hCpuB, bBytes);
-        shim.memHostAlloc(&hCpuX, xBytes);
-        shim.memHostAlloc(&hChg, cBytes);
-        const PxgDevicePtr dCpuB = hCpuB ? shim.hostGetDevicePointer(hCpuB) : 0;
-        const PxgDevicePtr dCpuX = hCpuX ? shim.hostGetDevicePointer(hCpuX) : 0;
-        const PxgDevicePtr dChg = hChg ? shim.hostGetDevicePointer(hChg) : 0;
-        if (!dDevB || !dDevX || !dUpd || !dDesc || !dCpuB || !dCpuX || !dChg)
+        const PxgDevicePtr dDevB = up(w.devBounds), dDevX = up(w.devXf);
+        const PxgDevicePtr dCpuB = pin(w.cpuBounds, hCpuB), dCpuX = pin(w.cpuXf, hCpuX), dChg = pin(w.changes, hChg);
+        const PxgDevicePtr dSims = up(w.shapeSims), dBodies = up(w.bodySims);
+        const PxgDevicePtr dB2W = up(mtcTransforms(w.linkB2W)), dB2A = up(mtcTransforms(w.linkB2A));
+        const PxgDevicePtr dArts = up(mtcArticulations(dB2W, dB2A));
+        const PxgDevicePtr dBlob = up(w.geometryBlob);
+        const PxgDevicePtr dShapes = up(mtcDeviceShapes(w, dBlob));
+        auto freeAll = [&]() {
+            for (PxgDevicePtr d : device) shim.memFree(d);
+            for (void* h : host) shim.memFreeHost(h);
+        };
+        if (!ok)
         {
             std::printf("  NOTE: no BDA / pinned memory -> skip\n");
-            if (dDevB) shim.memFree(dDevB);
-            if (dDevX) shim.memFree(dDevX);
-            if (dUpd) shim.memFree(dUpd);
-            if (dDesc) shim.memFree(dDesc);
-            if (hCpuB) shim.memFreeHost(hCpuB);
-            if (hCpuX) shim.memFreeHost(hCpuX);
-            if (hChg) shim.memFreeHost(hChg);
+            freeAll();
             return;
         }
-        std::memcpy(hCpuB, w.cpuBounds.data(), bBytes);
-        std::memcpy(hCpuX, w.cpuXf.data(), xBytes);
-        std::memcpy(hChg, w.changes.data(), cBytes);
-        shim.memcpyHtoD(dDevB, w.devBounds.data(), bBytes);
-        shim.memcpyHtoD(dDevX, w.devXf.data(), xBytes);
-        shim.memcpyHtoD(dUpd, w.updated.data(), uBytes);
-        physx::PxgUpdateActorDataDesc desc;   // the device copy; only mUpdated is read
-        std::memset(&desc, 0, sizeof(desc));
-        desc.mUpdated = reinterpret_cast<physx::PxU32*>(dUpd);
-        shim.memcpyHtoD(dDesc, &desc, sizeof(desc));
 
         EngineBlob blob;   // PX_CUDA_KERNEL_PARAM order of mergeBoundsAndTransformsChanges
         blob.add<uint64_t>(dDevB);
         blob.add<uint64_t>(dDevX);
-        blob.add<uint64_t>(dDesc);
         blob.add<uint64_t>(dCpuB);
         blob.add<uint64_t>(dCpuX);
+        blob.add<uint32_t>(w.numTransforms);
         blob.add<uint64_t>(dChg);
         blob.add<uint32_t>(w.numChanges);
+        blob.add<uint64_t>(dSims);
+        blob.add<uint64_t>(dBodies);
+        blob.add<uint64_t>(dArts);
+        blob.add<uint64_t>(dShapes);
         blob.finish();
-        PXG_CHECK_MSG(blob.bytes.size() == 56u, "engine blob is 56 bytes (got %zu)", blob.bytes.size());
+        PXG_CHECK_MSG(blob.bytes.size() == 88u, "engine blob is 88 bytes (got %zu)", blob.bytes.size());
         PXG_CHECK_MSG(shim.launchKernel(0, mtcGrid(w.numChanges), 1, 1, blob.bytes.data(),
                                         uint32_t(blob.bytes.size())) == PxgResult::Success,
                       "%s: launch %s", L.name, MTC_KERNEL);
         shim.streamSynchronize();
 
         MtcWorld g = w;
-        shim.memcpyDtoH(g.devBounds.data(), dDevB, bBytes);
-        shim.memcpyDtoH(g.devXf.data(), dDevX, xBytes);
-        shim.memcpyDtoH(g.updated.data(), dUpd, uBytes);
-        std::memcpy(g.cpuBounds.data(), hCpuB, bBytes);   // re-read through the CPU pointers
-        std::memcpy(g.cpuXf.data(), hCpuX, xBytes);
-        std::memcpy(g.changes.data(), hChg, cBytes);
-        shim.memFree(dDevB);
-        shim.memFree(dDevX);
-        shim.memFree(dUpd);
-        shim.memFree(dDesc);
-        shim.memFreeHost(hCpuB);
-        shim.memFreeHost(hCpuX);
-        shim.memFreeHost(hChg);
+        shim.memcpyDtoH(g.devBounds.data(), dDevB, g.devBounds.size() * sizeof(Bounds3));
+        shim.memcpyDtoH(g.devXf.data(), dDevX, g.devXf.size() * sizeof(CachedTransform));
+        std::memcpy(g.cpuBounds.data(), hCpuB, g.cpuBounds.size() * sizeof(Bounds3));   // re-read through the CPU pointers
+        std::memcpy(g.cpuXf.data(), hCpuX, g.cpuXf.size() * sizeof(CachedTransform));
+        std::memcpy(g.changes.data(), hChg, g.changes.size() * 4u);
+        freeAll();
 
         const uint32_t bad = mtcCompareWorld(L.name, g, e);
-        PXG_CHECK_MSG(bad == 0, "%s (grid %u): %u words differ bitwise from updateTransformAndBoundArray.cu:29-57",
+        PXG_CHECK_MSG(bad == 0, "%s (grid %u): %u words differ bitwise from mergeTransformCacheAndBoundArrayChanges",
                       L.name, mtcGrid(w.numChanges), bad);
     }
 }

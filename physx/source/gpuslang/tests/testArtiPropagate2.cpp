@@ -50,6 +50,8 @@
 //    0 flushes + zeroes mStateDirty (ZERO, not eVEL_DIRTY); partition != 0
 //    runs only under eHAS_IMPULSES and only when mPartitionAverageScale > 0,
 //    and does NOT clear the flags;
+//  * 5.13: a holding link in word 1 of the path ends the partial walk, so the
+//    path bits in word 0 stay unprocessed (counted and required);
 //  * the velocity early-out on scale == 0, the two (dirtyIndex, writeIndex)
 //    pairs, the wordA & ~wordB walk seeded from mCommonLinkDeltaVelocity
 //    (only when partitionId != 0 AND dirtyLink != ~0), and the TGS packing
@@ -387,6 +389,20 @@ static void p2Seed(P2Arena& B, uint32_t salt)
                 }
             }
 
+    // the holding link's own path, root bit included: in the engine's data the
+    // common node and its ancestors are always part of the partition's path, and
+    // only the common node's own bit can stop the walk
+    for (uint32_t p = 0; p < P2_NB_PARTITIONS; ++p)
+        for (uint32_t a = 0; a < P2_NB; ++a)
+        {
+            const uint32_t hold = B.holding[size_t(p) * P2_NB + a];
+            if (hold == P2_NONE) continue;
+            const uint32_t w = a / 32, lane = a % 32;
+            for (uint32_t j = 0; j < P2_WORDSIZE; ++j)
+                B.ppp[((size_t(w) + size_t(p) * P2_NB_BATCH) * P2_WORDSIZE + j) * 32 + lane] |=
+                    B.bf[((size_t(w) * P2_MAX_LINKS + hold) * P2_WORDSIZE + j) * 32 + lane];
+        }
+
     // slabDirtyMasks: per partition, per slab, per articulation
     for (uint32_t p = 0; p < P2_NB_PARTITIONS; ++p)
         for (uint32_t s = 0; s < P2_NB_SLABS; ++s)
@@ -415,7 +431,8 @@ static uint32_t p2CountSlabs(const P2Arena& W, uint32_t bodyIndex)
 }
 
 static void p2MirrorImpulses(P2Arena& W, uint32_t partitionId,
-                             uint32_t& flushes, uint32_t& partials, uint32_t& scaleSkips)
+                             uint32_t& flushes, uint32_t& partials, uint32_t& scaleSkips,
+                             uint32_t& skippedLowerBits)
 {
     for (uint32_t a = 0; a < P2_NB; ++a)
     {
@@ -446,12 +463,12 @@ static void p2MirrorImpulses(P2Arena& W, uint32_t partitionId,
                 const uint32_t offset2 = (w + partitionId * P2_NB_BATCH) * P2_WORDSIZE;
                 const uint32_t refCount = p2CountSlabs(W, P2_REF_OFFSET + a);
                 const float scale = 1.0f / float(refCount);
-                uint32_t slabHits = 0, walkHits = 0, lowerWordHits = 0;
+                uint32_t slabHits = 0, walkHits = 0;
                 pxgref::aiMirror2(W.slab.data(), W.imp.data(), &ab, lk, df, a,
                                   P2_MAX_LINKS, P2_NB, P2_NB_SLABS, scale,
                                   &W.ppp[size_t(offset2) * 32], P2_WORDSIZE,
                                   dirtyLink, dirtyFlag, lane,
-                                  slabHits, walkHits, lowerWordHits);
+                                  slabHits, walkHits, skippedLowerBits);
             }
             else
                 ++scaleSkips;
@@ -563,19 +580,22 @@ static size_t p2Run(PxgCudaShim& shim, uint32_t partitionId, uint32_t salt, bool
     p2Seed(A, salt);
 
     P2Arena W = A;
-    uint32_t flushes = 0, partials = 0, scaleSkips = 0;
-    p2MirrorImpulses(W, partitionId, flushes, partials, scaleSkips);
+    uint32_t flushes = 0, partials = 0, scaleSkips = 0, skippedLowerBits = 0;
+    p2MirrorImpulses(W, partitionId, flushes, partials, scaleSkips, skippedLowerBits);
     uint32_t writes = 0, corrected = 0, earlyOuts = 0;
     p2MirrorVelocity(W, partitionId, isTGS, writes, corrected, earlyOuts);
 
-    std::printf("[ info ] prop2(p=%u,%s): flushes %u, partials %u, scaleSkips %u; "
+    std::printf("[ info ] prop2(p=%u,%s): flushes %u, partials %u, scaleSkips %u, "
+                "skippedLowerBits %u; "
                 "writes %u, corrected %u, earlyOuts %u\n",
-                partitionId, isTGS ? "tgs" : "pgs", flushes, partials, scaleSkips, writes,
-                corrected, earlyOuts);
+                partitionId, isTGS ? "tgs" : "pgs", flushes, partials, scaleSkips,
+                skippedLowerBits, writes, corrected, earlyOuts);
     if (partitionId == 0)
         PXG_CHECK_MSG(flushes > 0 && corrected == 0, "partition-0 coverage");
     else
         PXG_CHECK_MSG(partials > 0 && scaleSkips > 0 && corrected > 0, "partition-N coverage");
+    if (partitionId != 0)
+        PXG_CHECK_MSG(skippedLowerBits > 0, "no holding link in word 1 above word-0 path bits");
     PXG_CHECK_MSG(writes > 0 && earlyOuts > 0, "velocity coverage");
 
     std::vector<PxgDevicePtr> bufs;

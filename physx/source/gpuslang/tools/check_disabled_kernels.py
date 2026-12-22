@@ -255,8 +255,8 @@ HOST_LIVE_CONTROLS = ['CLOTH_SPHERE_CG']
 # gains a fetch, it becomes a kernel the engine will call and this port will not
 # answer -- so it must be read and ported, and this checker is the thing that
 # says so.  It also puts a number on something p4Manifest's coverage figure does
-# not distinguish: under PhysX 5.12, 13 of the 487 registry entries cannot be
-# reached at all, so 474 is the count of kernels a running engine can actually ask
+# not distinguish: under PhysX 5.13, 13 of the 488 registry entries cannot be
+# reached at all, so 475 is the count of kernels a running engine can actually ask
 # for (5.6.1: 12 of 501, so 489).  That is
 # recorded HERE rather than folded into the percentage, because the list lives in
 # this file and a second copy in C++ would be exactly the drift this port keeps

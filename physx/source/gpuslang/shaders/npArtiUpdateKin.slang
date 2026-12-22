@@ -36,10 +36,10 @@
 //
 // Launch: block (32, 2, 1) -- one warp per articulation -- GRID-STRIDED
 // (grid = min(engine cap, ceil(nbArticulations/2))).  ABI row
-// {8,8,8,8,8,8,4,8,8,4,1} (80-byte blob).
+// {8,8,8,8,8,8,4,8,8,4,4,1} (88-byte blob, 5.13).
 //
 // TRAPS, each a sweep mutant unless marked:
-//  1. gpuIndices may be NULL: then the kernel walks ALL scDesc->nbArticulations
+//  1. gpuIndices may be NULL: then the kernel walks ALL nbSlots slots (5.13), i.e. the
 //     articulations by plain index (the automatic pre-sim call).  Non-null:
 //     nbElements remapped jobs (the direct-API call).
 //  2. The eNEEDS_KINEMATIC_UPDATE bit (1<<20) gates the whole body AND is
@@ -111,7 +111,7 @@ static const uint UK_J_SPHERICAL = 4u;
 
 struct UkParams
 {
-    uint64_t scDesc;           // @0  const PxgArticulationCoreDesc*
+    uint64_t articulations;    // @0  PxgArticulation* (5.13; a PxgArticulationCoreDesc* before)
     uint64_t shapeSims;        // @8  const PxgShapeSim*
     uint64_t convexShapes;     // @16 const PxgShape*
     uint64_t transformCache;   // @24 PxsCachedTransform*
@@ -122,7 +122,9 @@ struct UkParams
     uint64_t bounds;           // @56 PxBounds3*
     uint64_t gpuIndices;       // @64 const PxArticulationGPUIndex* (may be NULL)
     uint nbElements;           // @72
-    uint zeroSimWord;          // @76 bool byte 0
+    uint nbSlots;              // @76 slots in articulations (5.13)
+    uint zeroSimWord;          // @80 bool byte 0
+    uint pad1;                 // @84
 }
 
 [[vk::push_constant]]
@@ -142,12 +144,14 @@ void artiUpdateKinematic(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId :
     const uint warpsPerGrid = WorkgroupCount().x * 2u;
     const bool zeroSim = (gUk.zeroSimWord & 0xFFu) != 0u;
 
-    // trap 1: NULL index buffer -> all articulations by plain index
+    // trap 1: NULL index buffer -> every SLOT by plain index.  Slots are not compacted
+    // after a removal, so live articulations can sit at or above the number of
+    // articulations simulated in the last step (5.13 walks nbSlots for that reason).
     const bool haveIndices = gUk.gpuIndices != 0uL;
     const uint nbArticulations = haveIndices
         ? gUk.nbElements
-        : (Ptr<uint>(gUk.scDesc + PXG_ARTI_CORE_NB_ARTICULATIONS))[0];
-    const uint64_t articulations = (Ptr<uint64_t>(gUk.scDesc + PXG_ARTI_CORE_ARTICULATIONS))[0];
+        : gUk.nbSlots;
+    const uint64_t articulations = gUk.articulations;
 
     // the deviation: a block-uniform trip count with dead iterations predicated
     const uint iters = (nbArticulations + warpsPerGrid - 1u) / warpsPerGrid;
@@ -173,7 +177,9 @@ void artiUpdateKinematic(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId :
             record = articulations + uint64_t(articulationIndex) * PXG_ARTI_STRIDE;
             // 5.12: with no index buffer, a slot whose data.index is not its own
             // (the 0xFFFFFFFF fill of an articulation removed before upload) is
-            // skipped -- the `continue` of the CUDA, predicated here so the
+            // skipped, and so is the slot of a removed articulation, which 5.13 marks
+            // with the same value (markArticulationSlotsEmptyLaunch) -- the
+            // `continue` of the CUDA, predicated here so the
             // block-wide barriers below stay uniform.
             valid = haveIndices || artiU32Field(record, PXG_ARTI_DATA_INDEX) == articulationIndex;
         }

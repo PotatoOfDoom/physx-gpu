@@ -628,6 +628,10 @@ pxg_compile_shader(cvxTriFinishBda convexTrimeshFinishContacts)
 # absent from PXG_HLSL_ENTRIES; integer/copy only, so absent from
 # PXG_NOCONTRACT_SHADERS.
 pxg_compile_shader(newArticulationsBda newArticulationsLaunch)
+
+# 5.13: markArticulationSlotsEmptyLaunch (updateBodiesAndShapes.cu) on the engine BDA
+# launch ABI -- marks the pool slots of removed articulations.
+pxg_compile_shader(markArticulationSlotsEmptyBda markArticulationSlotsEmptyLaunch)
 pxg_compile_shader(updateArticulationsBda updateArticulationsLaunch)
 # P8.82's artiCoreDescProbe: a test-only read-back of the PxgArticulationCoreDesc
 # address map (testArtiCoreDescLayout).  Until 5.6.1 it shared dmaArtiResidualBda with

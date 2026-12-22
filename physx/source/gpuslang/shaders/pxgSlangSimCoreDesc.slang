@@ -115,13 +115,12 @@ public struct PxgRigidBodyAccelerationGpu
     public float pad1;      // @28
 }
 
-// mirrors PxgUpdateActorDataDesc (80 bytes incl. 4 bytes of padding after
-// mBitMapWordCounts; only ever dereferenced as desc[0]).  This is the DIRECT-GPU
+// mirrors PxgUpdateActorDataDesc (64 bytes since 5.13, which dropped
+// mChangedAABBMgrHandles and mBitMapWordCounts; only ever dereferenced as desc[0]).  This is the DIRECT-GPU
 // API's twin of PxgSimulationCoreDesc: the same pipeline stage, a different and
 // much smaller descriptor, uploaded from PxgSimulationCore::gpuDmaUpdateData().
 //
-// P9.79 added it for mergeChangedAABBMgrHandlesLaunch, which is launched from
-// ScPipeline.cpp:355 under `if (isDirectGPUAPIInitialized())` and nowhere else.
+// Read by the direct-GPU API's rigid write kernels (directApiBda.slang).
 // Its offsets are pinned against the real struct by static_asserts in
 // tests/testDirectApiBdaWrite.cpp (every field and the size, P9.93) -- NOT by
 // testSimCoreDescLayout, as this comment said until P9.93.
@@ -134,11 +133,8 @@ public struct PxgUpdateActorDataDescGpu
     public uint64_t mRigidNodeIndices;          // @32 PxNodeIndex*
     public uint64_t mShapeIndices;              // @40 PxU32*
     public uint64_t mUpdated;                   // @48 PxU32*  (direct-API changed handles)
-    public uint64_t mChangedAABBMgrHandles;     // @56 PxU32*  (CPU-API changed handles)
-    public uint mBitMapWordCounts;              // @64 (+4 bytes pad)
-    public uint _pad0;                          // @68
-    public uint64_t mShapeSimsBufferDeviceData; // @72 const PxgShapeSim*
-}                                               // = 80
+    public uint64_t mShapeSimsBufferDeviceData; // @56 const PxgShapeSim*
+}                                               // = 64
 
 // mirrors PxBounds3 (24 bytes, two tightly packed PxVec3)
 public struct PxBounds3Gpu

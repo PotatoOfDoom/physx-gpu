@@ -84,16 +84,18 @@
 // at all, and dropping the staging removes the only reason one would appear.
 //
 // ===========================================================================
-// A FAITHFULLY TRANSCRIBED ENGINE QUIRK
+// THE FIXED-BASE ROOT VELOCITY (5.13)
 // ===========================================================================
 //
-// `PxgArticulationData::numJointDofs` is a PxU16, and the CUDA reads it TWICE
-// with different widths: `const PxU8 dofs = ...numJointDofs` sizes the
-// zero-fills, while `const PxU32 numDofs = ...numJointDofs` sizes the copies
-// from dofData.  For an articulation with more than 255 dofs (64 links x up to
-// 6 dofs each is reachable) those disagree, and the else-branches would zero
-// only `dofs & 0xFF` entries.  Transcribed exactly as written, truncation and
-// all: this port reproduces the engine, it does not fix it.
+// The CUDA copies the link records, `__syncwarp()`s, and then lane 0 runs
+// clearRootVelocity for an eFIX_BASE articulation: a fixed base does not move,
+// whatever root velocity the CPU record holds.  The barrier orders the clear after
+// the copy, and a barrier is what this kernel must not have (see above).  So the copy
+// itself writes zero to those six words of the root record; every word still has one
+// writer.  motionVelocities is zero-filled here in any case.
+//
+// (Until 5.12 the zero-fills of the dof arrays were sized by a PxU8 read of the PxU16
+// numJointDofs, which left entries unset from 256 dofs on; 5.13 fixed that.)
 
 import pxgSlangArticulationDesc;
 
@@ -178,9 +180,20 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
     const uint dirtyFlags = update.dirtyFlags;
 
     // ---- per-link arrays, staged pool slice -> the articulation's own buffer ----
-    naCopy(artiPtrField(newArticulation, PXG_ARTI_LINKS),
-           scDesc.mNewLinks + uint64_t(startIndex) * PXG_ARTI_LINK_SIZE,
-           PXG_ARTI_LINK_SIZE * nbLinks, lane);
+    {
+        const bool fixBase =
+            (artiU8Field(newArticulation, PXG_ARTI_DATA_FLAGS) & PXG_ARTI_FLAG_FIX_BASE) != 0u;
+        Ptr<uint> d = Ptr<uint>(artiPtrField(newArticulation, PXG_ARTI_LINKS));
+        Ptr<uint> sl = Ptr<uint>(scDesc.mNewLinks + uint64_t(startIndex) * PXG_ARTI_LINK_SIZE);
+        const uint n = (PXG_ARTI_LINK_SIZE * nbLinks) >> 2;
+        for (uint i = lane; i < n; i += NA_WARP_SIZE)
+        {
+            const uint value = sl[i];
+            // the root record's velocities of a fixed base (see the header note)
+            const bool clear = fixBase && i < (PXG_ARTI_LINK_SIZE >> 2) && artiIsLinkVelocityWord(i);
+            d[i] = clear ? 0u : value;
+        }
+    }
 
     naCopy(artiPtrField(newArticulation, PXG_ARTI_LINK_WAKE_COUNTERS),
            scDesc.mNewLinkWakeCounters + uint64_t(startIndex) * 4u,
@@ -323,13 +336,8 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
     }
 
     // ---- joint dof state: from dofData where the host marked it dirty, zero
-    //      otherwise.  `dofsTruncated` reproduces the CUDA's PxU8 read; see the
-    //      header note.  The offset advances only on the dirty branches, so the
+    //      otherwise.  The offset advances only on the dirty branches, so the
     //      dofData layout is exactly the order of these five tests. ----
-    const uint dofsTruncated =
-        artiU16Field(newArticulation, PXG_ARTI_DATA_NUM_JOINT_DOFS) & 0xFFu;
-    const uint zeroFillSize = 4u * dofsTruncated;
-
     const uint numDofs = artiU16Field(newArticulation, PXG_ARTI_DATA_NUM_JOINT_DOFS);
     uint offset = dofStartIndex;
 
@@ -340,7 +348,7 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         offset += numDofs;
     }
     else
-        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_POSITIONS), 0u, zeroFillSize, lane);
+        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_POSITIONS), 0u, 4u * numDofs, lane);
 
     if ((dirtyFlags & PXG_ARTI_DIRTY_VELOCITIES) != 0u)
     {
@@ -349,7 +357,7 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         offset += numDofs;
     }
     else
-        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_VELOCITIES), 0u, zeroFillSize, lane);
+        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_VELOCITIES), 0u, 4u * numDofs, lane);
 
     if ((dirtyFlags & PXG_ARTI_DIRTY_FORCES) != 0u)
     {
@@ -358,7 +366,7 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         offset += numDofs;
     }
     else
-        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_FORCE), 0u, zeroFillSize, lane);
+        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_FORCE), 0u, 4u * numDofs, lane);
 
     if ((dirtyFlags & PXG_ARTI_DIRTY_JOINT_TARGET_POS) != 0u)
     {
@@ -367,7 +375,7 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         offset += numDofs;
     }
     else
-        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_TARGET_POSITIONS), 0u, zeroFillSize, lane);
+        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_TARGET_POSITIONS), 0u, 4u * numDofs, lane);
 
     if ((dirtyFlags & PXG_ARTI_DIRTY_JOINT_TARGET_VEL) != 0u)
     {
@@ -376,7 +384,7 @@ void newArticulationsLaunch(uint3 groupThreadId : SV_GroupThreadID,
         offset += numDofs;
     }
     else
-        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_TARGET_VELOCITIES), 0u, zeroFillSize, lane);
+        naFill(artiPtrField(newArticulation, PXG_ARTI_JOINT_TARGET_VELOCITIES), 0u, 4u * numDofs, lane);
 
     // external accelerations: the staged per-link slice when dirty, zero otherwise
     if ((dirtyFlags & PXG_ARTI_DIRTY_EXT_ACCEL) != 0u)

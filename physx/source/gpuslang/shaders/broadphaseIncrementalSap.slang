@@ -28,8 +28,10 @@
 //
 // Slang port of performIncrementalSAP (BP_INCREMENTAL_SAP) from
 // gpubroadphase/src/CUDA/broadphase.cu.  This is the sweep-and-prune core of the
-// incremental broad phase: it consumes the per-projection comparison prefix sum
-// (incrementalComparisons / totalIncrementalComparisons, produced by
+// incremental broad phase: it consumes the two-level comparison prefix sum
+// (incrementalWarpComparisons: one 64-bit base per 32 projections;
+// incrementalComparisons: the 32-bit offset within that warp;
+// totalIncrementalComparisons, all produced by
 // broadphaseIncrementalHistogram) and the start/end-point histograms + ordered
 // handles (produced by broadphaseEndPtHistogram), and emits the found (newly
 // overlapping) and lost (newly separated) volume pairs.
@@ -37,8 +39,9 @@
 // Grid: (gridDimX, 3, 1) — SV_GroupID.y selects the axis; block = 256 threads.
 // For each axis, totalComparisons[axis] units of work are distributed over the
 // grid via a grid-stride loop of 256-wide logical blocks.  Each work item:
-//   1. binary-searches incrementalComparisons to find its projection index and
-//      the offset within that projection's comparison range;
+//   1. binary-searches the warp bases, then the warp's projections, to find its
+//      projection index and the offset within that projection's comparison range
+//      (5.13: work and block ids are 64-bit, the total can exceed 32 bits);
 //   2. derives the swap partner (otherHandle) from the ordered start/end handle
 //      arrays, selected by the projection's start/end kind and up/down pass
 //      (down pass reads last frame's data, up pass this frame's);
@@ -139,6 +142,22 @@ bool filtering(uint groupId, uint otherGroupId, uint envId, uint otherEnvId)
 
 // largest index into the sorted `data` array s.t. data[index] <= value;
 // 0 if data[0] > value
+uint binarySearch64(Ptr<uint64_t> data, uint numElements, uint64_t value)
+{
+    uint left = 0;
+    uint right = numElements;
+    while (left < right)
+    {
+        const uint pos = (left + right) / 2u;
+        const uint64_t element = data[pos];
+        if (element <= value)
+            left = pos + 1u;
+        else
+            right = pos;
+    }
+    return left != 0u ? left - 1u : 0u;
+}
+
 uint binarySearch(Ptr<uint> data, uint numElements, uint value)
 {
     uint left = 0;
@@ -153,6 +172,24 @@ uint binarySearch(Ptr<uint> data, uint numElements, uint value)
             right = pos;
     }
     return left != 0u ? left - 1u : 0u;
+}
+
+// mirrors findIncrementalProjection() in broadphase.cu: the projection that owns
+// comparison workId, and the comparison's offset within that projection
+uint findIncrementalProjection(Ptr<uint64_t> warpComparisons, uint64_t comparisons, uint nbProjections,
+                               uint64_t workId, out uint offset)
+{
+    const uint nbWarps = (nbProjections + WARP - 1u) / WARP;
+    const uint warpId = binarySearch64(warpComparisons, nbWarps, workId);
+
+    // The comparisons of a warp fit in 32 bits
+    const uint workIdInWarp = uint(workId - warpComparisons[warpId]);
+
+    const uint firstProjection = warpId * WARP;
+    Ptr<uint> warpOffsets = Ptr<uint>(comparisons + uint64_t(firstProjection) * 4ull);
+    const uint local = binarySearch(warpOffsets, min(nbProjections - firstProjection, WARP), workIdInWarp);
+    offset = workIdInWarp - warpOffsets[local];
+    return firstProjection + local;
 }
 
 groupshared uint gsAcc[BLOCK];          // per-lane packed (found | lost<<16) scan
@@ -191,7 +228,8 @@ void performIncrementalSAP(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID
     const bool useEnvIds = desc[0].updateData_envIDs != 0; // .cu's `envIds ?` NULL check
 
     // per-axis device pointers (axis = gid.y)
-    Ptr<uint> incComparisons = Ptr<uint>(desc[0].incrementalComparisons[axis]);
+    const uint64_t incComparisons = desc[0].incrementalComparisons[axis];
+    Ptr<uint64_t> warpComparisons = Ptr<uint64_t>(desc[0].incrementalWarpComparisons[axis]);
     Ptr<uint> ranksArr = Ptr<uint>(desc[0].boxProjectionRanks[axis]);
     Ptr<uint> boxHandlesArr = Ptr<uint>(desc[0].boxHandles[axis]); // boxHandles[0][axis]
     Ptr<uint> newBounds = Ptr<uint>(desc[0].newIntegerBounds);
@@ -201,13 +239,14 @@ void performIncrementalSAP(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID
     Ptr<uint> foundReport = Ptr<uint>(desc[0].foundPairReport); // PxgBroadPhasePair = 2 uints
     Ptr<uint> lostReport = Ptr<uint>(desc[0].lostPairReport);
 
-    const uint totalCmpsThisAxis = desc[0].totalIncrementalComparisons[axis];
-    const uint nbBlocksRequired = (totalCmpsThisAxis + BLOCK - 1u) / BLOCK;
+    // The number of comparisons can exceed 32 bits, so work ids and block counters are 64-bit
+    const uint64_t totalCmpsThisAxis = desc[0].totalIncrementalComparisons[axis];
+    const uint64_t nbBlocksRequired = (totalCmpsThisAxis + uint64_t(BLOCK - 1u)) / uint64_t(BLOCK);
 
     // grid-stride loop over 256-wide logical blocks assigned to this group
-    for (uint blockId = gid.x; blockId < nbBlocksRequired; blockId += gridDimX)
+    for (uint64_t blockId = uint64_t(gid.x); blockId < nbBlocksRequired; blockId += uint64_t(gridDimX))
     {
-        const uint workId = blockId * BLOCK + tid;
+        const uint64_t workId = blockId * uint64_t(BLOCK) + uint64_t(tid);
 
         uint handle = PX_INVALID_U32;
         uint otherHandle = PX_INVALID_U32;
@@ -216,7 +255,8 @@ void performIncrementalSAP(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID
 
         if (workId < totalCmpsThisAxis)
         {
-            const uint index = binarySearch(incComparisons, nbProjections, workId);
+            uint offset;
+            const uint index = findIncrementalProjection(warpComparisons, incComparisons, nbProjections, workId, offset);
             const uint sortedHandle = boxHandlesArr[index];
             const uint isStartHandle = isStartProjection(sortedHandle) ? 1u : 0u;
             handle = getHandle(sortedHandle);
@@ -224,7 +264,6 @@ void performIncrementalSAP(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID
             const uint groupId = groupsArr[handle];
             const uint envId = useEnvIds ? envsArr[handle] : PX_INVALID_U32;
 
-            const uint offset = workId - incComparisons[index];
             const uint prevIndex = ranksArr[index];
             const uint downPass = prevIndex > index ? 1u : 0u;
             const uint startIndex = (downPass != 0u) ? index : (prevIndex + 1u);

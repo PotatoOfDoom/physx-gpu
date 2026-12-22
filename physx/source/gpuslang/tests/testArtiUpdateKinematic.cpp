@@ -33,7 +33,13 @@
 // PxTransform::transform/transformInv, PxMat33(q), the updateCacheAndBound
 // geometry switch, the PxNodeIndex binary search + backward walk).
 //
-// Pins: the NULL-gpuIndices round (walk ALL articulations by index), the
+// 5.13: arg 0 is the PxgArticulation* itself (no PxgArticulationCoreDesc), and
+// nbSlots @76 replaces the descriptor's nbArticulations.  Pins: the NULL-gpuIndices
+// rounds walk nbSlots slots by index -- 12 in one round and 14 in the other, where
+// record 12 must be updated and record 14 must not -- and skip a slot whose
+// data.index is not the slot (never uploaded, or marked after a removal by
+// markArticulationSlotsEmptyLaunch); with indices nbSlots is a larger count than
+// nbElements and must not be used.  Further pins: the
 // eNEEDS_KINEMATIC_UPDATE gate that is CLEARED even for articulations the
 // !zeroSimOutput && !positionsDirty early-out skips, the 16-vs-12-byte
 // temp strides, the NEGATED revolute angle + shortest-angle flip, the
@@ -101,15 +107,17 @@ static_assert(physx::Dy::ArticulationDirtyFlag::eNEEDS_KINEMATIC_UPDATE == (1u <
 
 static std::vector<uint8_t> artiUkLoader(const char* file) { return loadShaderBlob(file); }
 
-const uint32_t UK_NB_LIVE = 12;      // articulations the launch names
+const uint32_t UK_NB_LIVE = 12;      // articulations the index list names
+const uint32_t UK_NB_SLOTS_LARGE = 14;   // nbSlots of the second walk without a list
 const uint32_t UK_NB_RECORDS = 16;   // + 4 guard records past the launch: eNEEDS
                                      // set, valid data, NEVER in a job -- a dropped
                                      // i<nb guard clears their dirty words visibly
 const uint32_t UK_MAX_LINKS = 6;
 const uint32_t UK_MAX_DOFS = 12;
 const uint32_t UK_RECORD_SIZE = 496;
-const uint32_t UK_JC_SIZE = 512;
-const uint32_t UK_UNUPLOADED_SLOT = 7;   // 5.12: data.index != slot -> skipped without gpuIndices   // sizeof(Dy::ArticulationJointCore), 5.12
+const uint32_t UK_JC_SIZE = 512;         // sizeof(Dy::ArticulationJointCore), 5.12
+const uint32_t UK_UNUPLOADED_SLOT = 7;   // 5.12: data.index != slot -> skipped without gpuIndices
+const uint32_t UK_REMOVED_SLOT = 10;     // 5.13: the same marker, in the record of a removed articulation
 const uint32_t UK_NB_SHAPES = 24;   // sorted node/shape table entries
 const uint32_t UK_GRID = 4;         // 8 warps: ceil(12/8)=2 iters, slots 12..15 DEAD
 
@@ -231,7 +239,6 @@ struct UkArena
     std::vector<float> cache;                // PxsCachedTransform, 8 floats
     std::vector<float> bounds;               // PxBounds3, 6 floats
     std::vector<float> boundsP89Old;         // P9.89 twin: the pre-P9.89 port's operation trees
-    std::vector<uint8_t> scDesc;
 };
 
 static void ukSeed(UkArena& A, uint32_t salt)
@@ -263,8 +270,10 @@ static void ukSeed(UkArena& A, uint32_t salt)
         const uint32_t nl = ukNumLinks(r);
         uint8_t* R = A.rec.data() + size_t(r) * UK_RECORD_SIZE;
         // 5.12: UK_UNUPLOADED_SLOT keeps the 0xFFFFFFFF data.index fill of a
-        // slot nothing was uploaded to -- the NULL-gpuIndices walk must skip it
-        const uint32_t idx = (r == UK_UNUPLOADED_SLOT) ? 0xFFFFFFFFu : r;
+        // slot nothing was uploaded to -- the NULL-gpuIndices walk must skip it.
+        // UK_REMOVED_SLOT has the marker of a removed articulation: otherwise a
+        // complete dirty record with shapes, so walking it would show
+        const uint32_t idx = (r == UK_UNUPLOADED_SLOT || r == UK_REMOVED_SLOT) ? 0xFFFFFFFFu : r;
         const uint32_t bsi = ukBodySim(r), dirty = ukDirtyWord(r);
         std::memcpy(R + 0, &idx, 4);
         std::memcpy(R + 4, &bsi, 4);
@@ -405,10 +414,6 @@ static void ukSeed(UkArena& A, uint32_t salt)
     std::memset(A.cache.data(), 0xAB, A.cache.size() * 4);
     std::memset(A.bounds.data(), 0xAB, A.bounds.size() * 4);
     A.boundsP89Old = A.bounds;
-
-    A.scDesc.assign(96, 0xAB);
-    const uint32_t nb = UK_NB_LIVE;
-    std::memcpy(A.scDesc.data() + 44, &nb, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +438,7 @@ static void ukMirror(UkArena& W, bool zeroSim, bool haveIndices,
         const uint32_t r = haveIndices ? jobs[j] : j;
         uint8_t* R = W.rec.data() + size_t(r) * UK_RECORD_SIZE;
         // 5.12: without gpuIndices, a slot whose data.index is not its own (never
-        // uploaded: the 0xFFFFFFFF fill) is skipped entirely
+        // uploaded, or marked after a removal: 0xFFFFFFFF) is skipped entirely
         if (!haveIndices)
         {
             uint32_t dataIndex;
@@ -750,7 +755,8 @@ static void ukCmp(UkStats& st, const char* what, const void* wantP, const void* 
     }
 }
 
-static UkStats ukRun(PxgCudaShim& shim, bool zeroSim, bool haveIndices, uint32_t salt)
+static UkStats ukRun(PxgCudaShim& shim, bool zeroSim, bool haveIndices, uint32_t nbSlots,
+                     uint32_t salt)
 {
     UkArena A;
     ukSeed(A, salt);
@@ -763,7 +769,7 @@ static UkStats ukRun(PxgCudaShim& shim, bool zeroSim, bool haveIndices, uint32_t
     }
     else
     {
-        for (uint32_t j = 0; j < UK_NB_LIVE; ++j)
+        for (uint32_t j = 0; j < nbSlots; ++j)
             jobs.push_back(j);
     }
     UkArena W = A;
@@ -814,11 +820,6 @@ static UkStats ukRun(PxgCudaShim& shim, bool zeroSim, bool haveIndices, uint32_t
         put(280, uint64_t(dTr) + uint64_t(r) * UK_MAX_LINKS * 12u);
     }
     PxgDevicePtr dRec = up(A.rec.data(), A.rec.size());
-    {
-        const uint64_t v = uint64_t(dRec);
-        std::memcpy(A.scDesc.data() + 32, &v, 8);
-    }
-    PxgDevicePtr dDesc = up(A.scDesc.data(), A.scDesc.size());
 
     PxgDevicePtr dNode = up(A.nodeIndices.data(), A.nodeIndices.size() * 8);
     PxgDevicePtr dSidx = up(A.shapeIndices.data(), A.shapeIndices.size() * 4);
@@ -850,14 +851,16 @@ static UkStats ukRun(PxgCudaShim& shim, bool zeroSim, bool haveIndices, uint32_t
 
     struct Params
     {
-        uint64_t scDesc, shapeSims, convexShapes, transformCache, rigidNodeIndices, shapeIndices;
+        uint64_t articulations, shapeSims, convexShapes, transformCache, rigidNodeIndices, shapeIndices;
         uint32_t numShapes, pad0;
         uint64_t bounds, gpuIndices;
-        uint32_t nbElements, zeroSimWord;
-    } prm = { uint64_t(dDesc), uint64_t(dSims), uint64_t(dShapes), uint64_t(dCache),
+        uint32_t nbElements, nbSlots, zeroSimWord, pad1;
+    } prm = { uint64_t(dRec), uint64_t(dSims), uint64_t(dShapes), uint64_t(dCache),
               uint64_t(dNode), uint64_t(dSidx), UK_NB_SHAPES, 0u,
               uint64_t(dBounds), uint64_t(dIdx),
-              haveIndices ? UK_NB_LIVE : 0u, zeroSim ? 1u : 0u };
+              haveIndices ? UK_NB_LIVE : 0u, nbSlots, zeroSim ? 1u : 0u, 0u };
+    static_assert(sizeof(Params) == 88 && offsetof(Params, nbSlots) == 76 &&
+                  offsetof(Params, zeroSimWord) == 80, "abi blob");
     PXG_CHECK_MSG(shim.launchKernel(0, UK_GRID, 1, 1, &prm, sizeof(prm)) == PxgResult::Success,
                   "launch artiUpdateKinematic");
     shim.streamSynchronize();
@@ -947,7 +950,7 @@ PXG_TEST(artiUpdateKinematic)
 {
     PxgSlangComputeDevice* dev = testDevice();
     const PxgKernelDef manifest[] = {
-        { "npArtiUpdateKin.spv", "artiUpdateKinematic", 80u, 0 },
+        { "npArtiUpdateKin.spv", "artiUpdateKinematic", 88u, 0 },
     };
     PxgCudaShim shim(dev, manifest, 1, &artiUkLoader);
 
@@ -963,15 +966,20 @@ PXG_TEST(artiUpdateKinematic)
     PXG_CHECK_MSG(nTrig > 2 && nExactRec > 2 && nSkipped > 1 && nUntouched > 0, "coverage hole");
 
     UkStats total;
-    const struct { bool zeroSim, haveIndices; uint32_t salt; } rounds[3] = {
-        { true, true, 3 }, { false, true, 7 }, { true, false, 11 },
+    // the last round is the automatic call before the simulation: no index list and
+    // no zeroing of the outputs
+    const struct { bool zeroSim, haveIndices; uint32_t nbSlots, salt; } rounds[4] = {
+        { true, true, UK_NB_RECORDS, 3 }, { false, true, UK_NB_RECORDS, 7 },
+        { true, false, UK_NB_LIVE, 11 }, { false, false, UK_NB_SLOTS_LARGE, 13 },
     };
+    PXG_CHECK_MSG(ukNeeds(UK_NB_LIVE) && ukPosDirty(UK_NB_LIVE) && !ukTrig(UK_NB_LIVE) &&
+                  ukNeeds(UK_NB_SLOTS_LARGE) && ukNeeds(UK_REMOVED_SLOT), "nbSlots coverage hole");
     for (const auto& rd : rounds)
     {
-        const UkStats st = ukRun(shim, rd.zeroSim, rd.haveIndices, rd.salt);
-        std::printf("[ info ] uk zeroSim=%d idx=%d: tolerated %zu words, max %u ulp, "
+        const UkStats st = ukRun(shim, rd.zeroSim, rd.haveIndices, rd.nbSlots, rd.salt);
+        std::printf("[ info ] uk zeroSim=%d idx=%d nbSlots=%u: tolerated %zu words, max %u ulp, "
                     "max abs %.3g, loud %zu, bad %zu\n",
-                    rd.zeroSim ? 1 : 0, rd.haveIndices ? 1 : 0, st.tolerated, st.maxUlp,
+                    rd.zeroSim ? 1 : 0, rd.haveIndices ? 1 : 0, rd.nbSlots, st.tolerated, st.maxUlp,
                     double(st.maxAbs), st.loud, st.bad);
         total.bad += st.bad;
         total.loud += st.loud;
@@ -982,7 +990,7 @@ PXG_TEST(artiUpdateKinematic)
     // convexes (18/20/22); the pre-P9.89 port's operation trees must change bits there.
     std::printf("[ info ] uk P9.89: %zu scaled-hull / %zu fast-path exact-record bound words differ "
                 "CUDA vs old port order\n", total.p89TwinDiffHull, total.p89TwinDiffFast);
-    // measured: 18 / 42 of 54 each (3 shapes x 6 words x 3 rounds)
+    // measured with the first three rounds: 18 / 42 of 54 each (3 shapes x 6 words x 3 rounds)
     PXG_CHECK_MSG(total.p89TwinDiffHull >= 12 && total.p89TwinDiffFast >= 30,
                   "P9.89 coverage: exact-record bound words separating the CUDA order from the pre-P9.89 twin: "
                   "scaled hull %zu (want >= 12), fast path %zu (want >= 30)",

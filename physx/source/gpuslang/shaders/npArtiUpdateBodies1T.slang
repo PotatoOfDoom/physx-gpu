@@ -73,10 +73,9 @@
 // folds `x + 0.0` away, IEEE does not -- the sign of a zero on a zero-mass link
 // would come out wrong).
 //
-// Transcribed quirks, kept: computeAndEnforceJointPositions reads mJointOffset
-// through a PxU8 local (:2463) -- the PxU32 field is truncated to its low byte
-// there and only there (trap T3; unreachable below 256 dofs per articulation,
-// recorded as an upstream candidate).  The reciprocals of the inverse inertia
+// computeAndEnforceJointPositions read mJointOffset through a PxU8 local until 5.12,
+// which was wrong from 256 dofs per articulation on; 5.13 fixed it (trap T3).
+// Transcribed quirks, kept: the reciprocals of the inverse inertia
 // diagonal (:2882) are unguarded true divides (trap T12).  The prefetch of
 // artiLinks[1].mParents (:2821) is unconditional in the .cu and reads past a
 // one-link articulation's slice; it is guarded on linkCount > 1 here, which is
@@ -154,8 +153,8 @@ void au1ComputeAndEnforceJointPositions(uint64_t linkBlocks, uint64_t dofBlocks,
     {
         const uint64_t link = linkBlocks + uint64_t(linkID) * PXG_AB_LINK_SIZE;
         const uint jointType = abU8(link, PXG_AB_LINK_mJointType, lane);
-        // trap T3: `PxU8 jointOffset = link.mJointOffset[...]` (:2463)
-        const uint jointOffset = abU32(link, PXG_AB_LINK_mJointOffset, lane) & 0xFFu;
+        // full width since 5.13 (trap T3)
+        const uint jointOffset = abU32(link, PXG_AB_LINK_mJointOffset, lane);
         const uint64_t dof = dofBlocks + uint64_t(jointOffset) * PXG_AB_DOF_SIZE;
 
         // "We don't need to deal with eREVOLUTE_UNWRAPPED case because there are no

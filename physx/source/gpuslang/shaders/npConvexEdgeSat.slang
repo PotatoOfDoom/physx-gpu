@@ -214,12 +214,17 @@ void ctEdgeCrossSat(uint3 dtid : SV_DispatchThreadID)
             else
             {
                 const uint L = index % 32u; // warp lane owning this pair
-                if (laneSep[L] < tempOverlap0)
+                // 5.13: the triangle edge must be the triangle's closest feature along the
+                // axis -- the third vertex may not be closer to the convex than the edge
+                const float3 toThirdVertex = triVerts[(vStartIndex + 2u) % 3u] - triVerts[vStartIndex];
+                const float thirdVertexProj = dotX(axis, toThirdVertex);
+                const float tolerance = 1e-4f * sqrt(dotX(toThirdVertex, toThirdVertex));
+                if (thirdVertexProj >= -tolerance && laneSep[L] < tempOverlap0)
                 {
                     laneSep[L] = tempOverlap0;
                     laneFN[L] = axis;
                 }
-                if (laneSep[L] < tempOverlap1)
+                if (thirdVertexProj <= tolerance && laneSep[L] < tempOverlap1)
                 {
                     laneSep[L] = tempOverlap1;
                     laneFN[L] = -axis;

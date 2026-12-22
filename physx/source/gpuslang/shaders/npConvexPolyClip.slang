@@ -41,7 +41,7 @@
 //   (3) a poly0 edge crosses a triangle edge (the poly0 edge is ray-traced to
 //       the triangle plane) — phase 3.
 // addContacts appends the surviving lanes' (pos, sep) to the transposed contact
-// buffer, dropping any with sep > maxSep (NaN-safe) and compacting via an
+// buffer, dropping any with sep > maxSep or sep < minSep (NaN-safe) and compacting via an
 // exclusive population scan up to NUM_TMP_CONTACTS_PER_PAIR = 32.
 //
 // Serialisation: one thread simulates the whole 32-lane warp with per-lane
@@ -78,7 +78,7 @@ struct PcIn
     float4 plane0;  // convex face plane: n.xyz, d = w
     float4 plane1;  // triangle plane: n.xyz, d = w
     float4 axis;    // separating axis xyz; w = maxSep
-    uint4 cfg;      // x=nbVerts0, y=initContacts, z/w unused
+    uint4 cfg;      // x=nbVerts0, y=initContacts, z=minSep (float bits), w unused
 }
 
 [[vk::push_constant]]
@@ -109,13 +109,13 @@ struct Warp
     uint cbase; // contact-buffer base (t * NUM_TMP)
 };
 
-// addContacts: append lanes in `flags` (after the sep<=maxSep NaN-safe gate),
+// addContacts: append lanes in `flags` (after the NaN-safe minSep/maxSep gate),
 // compacted by exclusive pop-scan, up to NUM_TMP.
-void addContacts(inout Warp wp, uint flags, float maxSep)
+void addContacts(inout Warp wp, uint flags, float minSep, float maxSep)
 {
     uint keep = 0u;
     for (uint L = 0u; L < 32u; ++L)
-        if ((flags & (1u << L)) != 0u && !(wp.sep[L] > maxSep))
+        if ((flags & (1u << L)) != 0u && !(wp.sep[L] > maxSep) && !(wp.sep[L] < minSep))
             keep |= (1u << L);
     const uint entry = wp.contactCount;
     uint added = 0u;
@@ -144,6 +144,7 @@ void ctPolyClip(uint3 dtid : SV_DispatchThreadID)
     const float4 plane1 = e.plane1;
     const float3 axis = e.axis.xyz;
     const float maxSep = e.axis.w;
+    const float minSep = asfloat(e.cfg.z);
     const uint nbVerts0 = e.cfg.x;
     const uint initContacts = e.cfg.y;
     const uint vbase = t * gParams.maxVerts0;
@@ -203,7 +204,7 @@ void ctPolyClip(uint3 dtid : SV_DispatchThreadID)
     uint band = 0xffffffffu;
     for (uint L = 0u; L < 32u; ++L) band &= ~out1[L];
     for (uint L = 0u; L < 32u; ++L) { wp.pos[L] = v1[L] - s1[L] * axis; wp.sep[L] = s1[L]; }
-    addContacts(wp, band & 7u, maxSep);
+    addContacts(wp, band & 7u, minSep, maxSep);
 
     bool anyOut1 = false;
     for (uint L = 0u; L < 32u; ++L) if (out1[L] != 0u) anyOut1 = true;
@@ -247,7 +248,7 @@ void ctPolyClip(uint3 dtid : SV_DispatchThreadID)
     for (uint L = 0u; L < nbVerts0; ++L) if (out0[L] == 0u) flag2 |= (1u << L);
     flag2 &= (1u << nbVerts0) - 1u;
     for (uint L = 0u; L < 32u; ++L) { wp.pos[L] = v0[L]; wp.sep[L] = s0[L]; }
-    addContacts(wp, flag2, maxSep);
+    addContacts(wp, flag2, minSep, maxSep);
 
     bool anyOut0 = false;
     for (uint L = 0u; L < nbVerts0; ++L) if (out0[L] != 0u) anyOut0 = true;
@@ -298,7 +299,7 @@ void ctPolyClip(uint3 dtid : SV_DispatchThreadID)
         }
         uint flag3 = 0u;
         for (uint L = 0u; L < 32u; ++L) if ((c[L] & lsb) != 0u) flag3 |= (1u << L);
-        addContacts(wp, flag3, maxSep);
+        addContacts(wp, flag3, minSep, maxSep);
         a &= (a - 1u);
     }
 

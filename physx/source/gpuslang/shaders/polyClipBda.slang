@@ -35,12 +35,15 @@
 //   @0    float4 plane0            (n.xyz, d)  — the convex face
 //   @16   float4 plane1            (n.xyz, d)  — the triangle
 //   @32   float4 axisAndMaxSep     (axis.xyz, maxSep)
-//   @48   uint4  counts            (nbVerts0, initContacts, triEdgeMask, _)
+//   @48   uint4  counts            (nbVerts0, initContacts, triEdgeMask, minSep float bits)
 //   @64   float4 v0[32]            poly0 vertex per lane (.xyz)
-//   @576  float4 v1[32]            poly1 vertex per lane (.xyz; only 0..2 matter)
+//   @576  float4 v1[32]            poly1 vertex per lane (.xyz; only 0..2 matter);
+//                                  v1[0].w = the SAT separation for pcMinSeparation
 //
 // Output record, 528 bytes per pair:
 //   @0    uint   nbContacts (the return value)
+//   @4    float  pcMinSeparation(v1[0].w, maxSep, v1[0..2]) -- the bound the engine
+//                cores pass as minSep, read out on its own (the clip uses counts.w)
 //   @16   float4 contacts[32]      (x, y, z, sep) as the module staged them
 //
 // Lanes at or past nbVerts0 still get a DEFINED v0 from the fixture.  In the
@@ -85,14 +88,20 @@ void polyClipLaunch(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
         const float3 v1 = Ptr<float4>(inBase + 576UL)[lane].xyz;
 
         const uint nb = pcPolyClip(lane, plane0, v0, counts.x, plane1, v1,
-                                   axisMax.xyz, axisMax.w, counts.z, counts.y);
+                                   axisMax.xyz, asfloat(counts.w), axisMax.w, counts.z, counts.y);
 
         // The module's staging buffer is groupshared; make the writes visible
         // before any lane reads them back out.
         GroupMemoryBarrierWithGroupSync();
 
         if (lane == 0u)
+        {
             Ptr<uint>(outBase)[0] = nb;
+
+            const Ptr<float4> tri = Ptr<float4>(inBase + 576UL);
+            Ptr<float>(outBase + 4UL)[0] = pcMinSeparation(tri[0].w, axisMax.w, tri[0].xyz,
+                                                           tri[1].xyz, tri[2].xyz);
+        }
 
         Ptr<float4>(outBase + 16UL)[lane] = pcContact(lane);
 

@@ -35,7 +35,8 @@
 //
 // Suite (ctest filter "polyClip"):
 //   polyClipCases — the three exit paths, plus rejection, degeneracy and the
-//                   coincident-polygon case the early-outs exist for.
+//                   coincident-polygon case the early-outs exist for, and the 5.13
+//                   minSep bound at each of the three addContacts call sites.
 
 #include "pxgTestFramework.h"
 
@@ -81,12 +82,18 @@ uint32_t lowestIndex(uint32_t v)
     return i;
 }
 
+const uint32_t ANY_COUNT = 0xffffffffu;
+
 struct ClipInput
 {
     float plane0[4];
     float plane1[4];
     V3 axis;
+    float minSep;        // 5.13; frame() sets -MAXF, which drops nothing
     float maxSep;
+    float separation;    // input of the pcMinSeparation read-out only
+    uint32_t expectAdded; // hand-derived count of added contacts, or ANY_COUNT
+    bool looseNan;       // a NaN made by arithmetic: compare NaN-ness, not its bits
     uint32_t nbVerts0;
     uint32_t initContacts;
     V3 v0[LANES];
@@ -94,15 +101,27 @@ struct ClipInput
 };
 
 // ---------------------------------------------------------------------------
-// the oracle: addContacts (convexTriangle.cuh:918) over 32 explicit lanes
+// the oracle: addContacts (convexTriangle.cuh, 5.13 :906) over 32 explicit lanes
 // ---------------------------------------------------------------------------
-void refAddContacts(uint32_t flags, const V3* pos, const float* sep, float maxSep,
+// gMinSepVariant replays wrong minSep handling, which cases 15-24 must tell apart from
+// the CUDA: bits 1/2/4 = call site 0/1/2 ignores minSep (all three: 5.12), 8 = a contact AT
+// minSep is dropped, 16 = the non-inverted test `sep >= minSep`, which drops a NaN.
+int gMinSepVariant = 0;
+
+void refAddContacts(uint32_t site, uint32_t flags, const V3* pos, const float* sep, float minSep, float maxSep,
                     float* contacts, uint32_t& nbContacts)
 {
     uint32_t ballot = 0;
     for (uint32_t l = 0; l < LANES; ++l)
-        if (!(sep[l] > maxSep))          // inverted test, so NaN counts as inside
+    {
+        // both tests are inverted, so NaN counts as inside
+        bool below = sep[l] < minSep;
+        if (gMinSepVariant & (1 << site)) below = false;
+        if (gMinSepVariant & 8) below = sep[l] <= minSep;
+        if (gMinSepVariant & 16) below = !(sep[l] >= minSep);
+        if (!(sep[l] > maxSep) && !below)
             ballot |= 1u << l;
+    }
     flags &= ballot;
 
     uint32_t addMask = 0;
@@ -120,6 +139,14 @@ void refAddContacts(uint32_t flags, const V3* pos, const float* sep, float maxSe
         }
     }
     nbContacts += popc(addMask);
+}
+
+// convexTriangleContactGen's lower bound (5.13 :1792-1797).  PxMax(a, b) = a > b ? a : b.
+float refMinSeparation(float separation, float contactDist, const V3 t[3])
+{
+    auto pxMax = [](float a, float b) { return a > b ? a : b; };
+    const float maxVertexDistSq = pxMax(pxMax(dot3(t[0], t[0]), dot3(t[1], t[1])), dot3(t[2], t[2]));
+    return separation - 0.1f * contactDist - 1e-5f * pxMax(1.0f, std::sqrt(maxVertexDistSq));
 }
 
 // 5.12 dnom0-fix coverage: edge-edge lanes flagged for a contact whose separation
@@ -175,7 +202,7 @@ uint32_t refPolyClip(const ClipInput& in, float* contacts, uint32_t& exitPath)
     {
         V3 pos[LANES];
         for (uint32_t l = 0; l < LANES; ++l) pos[l] = sub(in.v1[l], scl(in.axis, s1[l]));
-        refAddContacts(b & 7u, pos, s1, in.maxSep, contacts, nbContacts);
+        refAddContacts(0u, b & 7u, pos, s1, in.minSep, in.maxSep, contacts, nbContacts);
     }
 
     if (anyOut1 == 0)
@@ -224,7 +251,7 @@ uint32_t refPolyClip(const ClipInput& in, float* contacts, uint32_t& exitPath)
         if (out0[l] == 0) notOut0Ballot |= 1u << l;
     }
 
-    refAddContacts(notOut0Ballot & ((1u << nbVerts0) - 1u), in.v0, s0, in.maxSep, contacts, nbContacts);
+    refAddContacts(1u, notOut0Ballot & ((1u << nbVerts0) - 1u), in.v0, s0, in.minSep, in.maxSep, contacts, nbContacts);
 
     if (anyOut0 == 0)
     {
@@ -276,7 +303,7 @@ uint32_t refPolyClip(const ClipInput& in, float* contacts, uint32_t& exitPath)
             }
             if (c[l] & lowBit) flags |= 1u << l;
         }
-        refAddContacts(flags, pos, sep, in.maxSep, contacts, nbContacts);
+        refAddContacts(2u, flags, pos, sep, in.minSep, in.maxSep, contacts, nbContacts);
     }
 
     return nbContacts;
@@ -338,7 +365,11 @@ void frame(ClipInput& ci, float depth, float maxSep)
     ci.plane0[0] = 0.0f; ci.plane0[1] = 0.0f; ci.plane0[2] = 1.0f; ci.plane0[3] = 0.0f;
     ci.plane1[0] = 0.0f; ci.plane1[1] = 0.0f; ci.plane1[2] = -1.0f; ci.plane1[3] = -depth;
     ci.axis = mk(0.0f, 0.0f, 1.0f);
+    ci.minSep = -MAXF;
     ci.maxSep = maxSep;
+    ci.separation = 0.0f;
+    ci.expectAdded = ANY_COUNT;
+    ci.looseNan = false;
     ci.initContacts = 0;
 }
 
@@ -351,12 +382,23 @@ void packInput(const ClipInput& ci, std::vector<float>& dst)
     std::memcpy(p + 4, ci.plane1, 16);
     p[8] = ci.axis.x; p[9] = ci.axis.y; p[10] = ci.axis.z; p[11] = ci.maxSep;
     uint32_t counts[4] = { ci.nbVerts0, ci.initContacts, 0u, 0u };
+    std::memcpy(&counts[3], &ci.minSep, 4);
     std::memcpy(p + 12, counts, 16);
     for (uint32_t i = 0; i < LANES; ++i)
     {
         p[16 + 4 * i + 0] = ci.v0[i].x; p[16 + 4 * i + 1] = ci.v0[i].y; p[16 + 4 * i + 2] = ci.v0[i].z;
         p[144 + 4 * i + 0] = ci.v1[i].x; p[144 + 4 * i + 1] = ci.v1[i].y; p[144 + 4 * i + 2] = ci.v1[i].z;
     }
+    p[144 + 3] = ci.separation;
+}
+
+// poly0 from four explicit corners, padding distinct as in ngon().
+void quad(ClipInput& ci, V3 a, V3 b, V3 c, V3 d)
+{
+    ci.nbVerts0 = 4;
+    const V3 q[4] = { a, b, c, d };
+    for (uint32_t i = 0; i < LANES; ++i)
+        ci.v0[i] = (i < 4) ? q[i] : mk(1000.0f + float(i), -1000.0f - float(i), 3.0f + float(i));
 }
 
 PXG_TEST(polyClipCases)
@@ -497,7 +539,84 @@ PXG_TEST(polyClipCases)
                         : (k < 1.0e-4f ? "upright triangle, |dnom0| < 1e-4" : "upright triangle, |dnom0| > 1e-4"));
     }
 
+    // 15-24: THE 5.13 minSep BOUND, `!(sep < minSep)` in addContacts.  The separations
+    //        are exact in binary floating point, so "just below" is one ulp.
+    const float below = std::nextafter(-0.25f, -1.0f);
+    const float nan = std::nanf("");
+    {   // 15: call site 0, the triangle's vertices.  plane0 is z = 0 and the axis +z, so
+        //     s1 is the vertex's z: one above minSep, one exactly at it, one an ulp below.
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        ngon(ci, 4, 2.0f, 0.0f, 0.0f);
+        triangle(ci, mk(-0.3f, -0.3f, -0.25f), mk(0.4f, -0.2f, below), mk(0.0f, 0.5f, -0.02f));
+        ci.minSep = -0.25f; ci.expectAdded = 2;
+        cases.push_back(ci); names.push_back("5.13 minSep, triangle vertices");
+    }
+    {   // 16: the same with a NaN vertex height: NaN < minSep is false, so it stays
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        ngon(ci, 4, 2.0f, 0.0f, 0.0f);
+        triangle(ci, mk(-0.3f, -0.3f, nan), mk(0.4f, -0.2f, below), mk(0.0f, 0.5f, -0.02f));
+        ci.minSep = -0.25f; ci.expectAdded = 2; ci.looseNan = true;
+        cases.push_back(ci); names.push_back("5.13 minSep, NaN triangle vertex");
+    }
+    {   // 17: call site 1, the convex polygon's vertices.  The triangle lies in z = 0
+        //     with normal -z, so s0 is minus the vertex's z.
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        quad(ci, mk(0.2f, -0.2f, 0.25f), mk(0.2f, 0.2f, -below), mk(-0.2f, 0.2f, 0.02f), mk(-0.2f, -0.2f, 1.0f));
+        triangle(ci, mk(-3.0f, -2.0f, 0.0f), mk(3.0f, -2.0f, 0.0f), mk(0.0f, 3.0f, 0.0f));
+        ci.minSep = -0.25f; ci.expectAdded = 2;
+        cases.push_back(ci); names.push_back("5.13 minSep, convex vertices");
+    }
+    {   // 18: the same with a NaN vertex height.  A third contact comes from call site 0:
+        //     the NaN also voids the two quad edge planes at that vertex (NaN * 0 in the
+        //     cross product), and the triangle's apex is inside the two that remain.
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        quad(ci, mk(0.2f, -0.2f, 0.25f), mk(0.2f, 0.2f, -below), mk(-0.2f, 0.2f, nan), mk(-0.2f, -0.2f, 1.0f));
+        triangle(ci, mk(-3.0f, -2.0f, 0.0f), mk(3.0f, -2.0f, 0.0f), mk(0.0f, 3.0f, 0.0f));
+        ci.minSep = -0.25f; ci.expectAdded = 3; ci.looseNan = true;
+        cases.push_back(ci); names.push_back("5.13 minSep, NaN convex vertex");
+    }
+    // 19-22: call site 2, the edge crossings.  The quad's edge x = 1 rises from z = 1/8
+    //        at y = -1 to z = 5/8 at y = 1; the flat triangle crosses it at y = -1/2 and
+    //        at y = 0, i.e. at lambda 1/4 and 1/2, with separations -1/4 and -3/8.  Two
+    //        triangle vertices lie inside the quad and always add a contact at 0.
+    //        plane0 stays z = 0, which only the vertex separations use.
+    {
+        const float minSeps[4] = { -0.375f, std::nextafter(-0.375f, 0.0f), -0.25f, std::nextafter(-0.25f, 0.0f) };
+        const uint32_t added[4] = { 4, 3, 3, 2 };
+        const char* nm[4] = { "5.13 minSep, both crossings kept", "5.13 minSep, deeper crossing an ulp below",
+                              "5.13 minSep, shallower crossing at the bound", "5.13 minSep, both crossings dropped" };
+        for (uint32_t k = 0; k < 4; ++k)
+        {
+            ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+            quad(ci, mk(1.0f, -1.0f, 0.125f), mk(1.0f, 1.0f, 0.625f), mk(-1.0f, 1.0f, 0.625f), mk(-1.0f, -1.0f, 0.125f));
+            triangle(ci, mk(0.0f, -0.5f, 0.0f), mk(3.0f, -0.5f, 0.0f), mk(0.0f, 0.25f, 0.0f));
+            ci.minSep = minSeps[k]; ci.expectAdded = added[k];
+            cases.push_back(ci); names.push_back(nm[k]);
+        }
+    }
+    {   // 23: a NaN separation at call site 2.  A NaN coordinate never gets this far (it
+        //     is neither in nor out, so its edge does not cross), hence a plane1 normal
+        //     whose products overflow: d.n1 = +inf - inf at both crossings, while dnom0
+        //     stays -1.  Two inside vertices plus two NaN crossings.
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        quad(ci, mk(2.0f, -4.0f, 0.0f), mk(2.0f, 4.0f, 0.0f), mk(-2.0f, 4.0f, 0.0f), mk(-2.0f, -4.0f, 0.0f));
+        triangle(ci, mk(0.0f, 0.0f, 0.0f), mk(8.0f, 8.0f, 0.0f), mk(0.0f, 1.0f, 0.0f));
+        ci.plane1[0] = 3.0e38f; ci.plane1[1] = -3.0e38f;
+        ci.minSep = -0.25f; ci.expectAdded = 4; ci.looseNan = true;
+        cases.push_back(ci); names.push_back("5.13 minSep, NaN edge crossings");
+    }
+    {   // 24: dropped contacts leave no hole: the exclusive scan runs over the surviving
+        //     lanes, on top of a non-zero base.  (Stored vertex 1 is the furthest one here,
+        //     the arm of pcMinSeparation's maximum that no other case takes.)
+        ClipInput ci{}; frame(ci, 0.0f, 0.05f);
+        quad(ci, mk(0.2f, -0.2f, 1.0f), mk(0.2f, 0.2f, 0.03f), mk(-0.2f, 0.2f, 1.0f), mk(-0.2f, -0.2f, 0.02f));
+        triangle(ci, mk(3.0f, -2.0f, 0.0f), mk(0.0f, 3.0f, 0.0f), mk(-3.5f, -2.0f, 0.0f));
+        ci.minSep = -0.25f; ci.initContacts = 3; ci.expectAdded = 2;
+        cases.push_back(ci); names.push_back("5.13 minSep, compaction");
+    }
+
     const uint32_t numPairs = uint32_t(cases.size());
+    for (uint32_t p = 0; p < numPairs; ++p) cases[p].separation = 0.31f - 0.077f * float(p);
     std::vector<float> input;
     for (const ClipInput& ci : cases) packInput(ci, input);
     std::vector<float> output(size_t(numPairs) * (528 / 4), -1.0f);
@@ -519,7 +638,9 @@ PXG_TEST(polyClipCases)
     const auto got = downloadBuffer<float>(dev, bOut, output.size());
 
     gGramAccepted = 0;
-    size_t bad = 0, pathsHit = 0;
+    size_t bad = 0, pathsHit = 0, badBound = 0, badExpect = 0;
+    uint32_t furthest = 0;           // bit k: vertex k is the furthest one; bit 3: all within 1
+    uint32_t variantLost[5] = {};    // cases that tell minSep variant 1 << v from the CUDA
     bool sawEarly1 = false, sawEarly2 = false, sawEdgeLoop = false, sawEmpty = false;
     for (uint32_t p = 0; p < numPairs; ++p)
     {
@@ -537,6 +658,39 @@ PXG_TEST(polyClipCases)
         const float* rec = got.data() + size_t(p) * (528 / 4);
         uint32_t gotN = 0;
         std::memcpy(&gotN, rec, 4);
+
+        if (cases[p].expectAdded != ANY_COUNT && refN - cases[p].initContacts != cases[p].expectAdded)
+        {
+            ++badExpect;
+            std::printf("  [%s] oracle added %u contacts, derived by hand %u\n",
+                        names[p], refN - cases[p].initContacts, cases[p].expectAdded);
+        }
+
+        // the bound the engine cores hand to polyClip
+        {
+            const V3* t = cases[p].v1;
+            const float want = refMinSeparation(cases[p].separation, cases[p].maxSep, t);
+            if (std::memcmp(&rec[1], &want, 4) != 0 && !(std::isnan(rec[1]) && std::isnan(want)))
+            {
+                ++badBound;
+                std::printf("  [%s] minSeparation got=%.9g ref=%.9g\n", names[p], rec[1], want);
+            }
+            const float d[3] = { dot3(t[0], t[0]), dot3(t[1], t[1]), dot3(t[2], t[2]) };
+            for (uint32_t k = 0; k < 3; ++k)
+                if (d[k] > 1.0f && d[k] > d[(k + 1) % 3] && d[k] > d[(k + 2) % 3]) furthest |= 1u << k;
+            if (d[0] < 1.0f && d[1] < 1.0f && d[2] < 1.0f) furthest |= 8u;
+        }
+
+        for (uint32_t v = 0; v < 5; ++v)
+        {
+            float twin[4 * MAX_CONTACTS] = {};
+            uint32_t path = 0;
+            const uint32_t gram = gGramAccepted;
+            gMinSepVariant = 1 << v;
+            if (refPolyClip(cases[p], twin, path) != refN) ++variantLost[v];
+            gMinSepVariant = 0;
+            gGramAccepted = gram;
+        }
 
         if (gotN != refN)
         {
@@ -556,7 +710,7 @@ PXG_TEST(polyClipCases)
                 uint32_t gb = 0, eb = 0;
                 std::memcpy(&gb, &g, 4);
                 std::memcpy(&eb, &e, 4);
-                if (gb != eb)
+                if (gb != eb && !(cases[p].looseNan && std::isnan(g) && std::isnan(e)))
                 {
                     ++bad;
                     if (bad <= 8)
@@ -575,6 +729,14 @@ PXG_TEST(polyClipCases)
     PXG_CHECK_MSG(sawEdgeLoop, "some pair runs the edge-edge loop");
     PXG_CHECK_MSG(sawEmpty, "some pair produces no contacts at all");
     PXG_CHECK_MSG(gGramAccepted > 0, "some edge-edge contact takes the 5.12 Gram/Cramer separation (|dnom0| <= 1e-4)");
+    PXG_CHECK_MSG(badExpect == 0, "the oracle adds the hand-derived contact counts (%zu differ)", badExpect);
+    PXG_CHECK_MSG(badBound == 0, "pcMinSeparation matches the CUDA bound (%zu mismatches)", badBound);
+    PXG_CHECK_MSG(furthest == 15u, "each vertex and the floor of 1 decide the bound's margin (0x%x)", furthest);
+    PXG_CHECK_MSG(variantLost[0] && variantLost[1] && variantLost[2],
+                  "ignoring minSep is visible at each addContacts call site (%u/%u/%u)",
+                  variantLost[0], variantLost[1], variantLost[2]);
+    PXG_CHECK_MSG(variantLost[3] >= 3u, "dropping a contact at minSep is visible (%u)", variantLost[3]);
+    PXG_CHECK_MSG(variantLost[4] >= 3u, "dropping a NaN separation is visible (%u)", variantLost[4]);
     PXG_CHECK_MSG(bad == 0, "polyClip matches the scalar oracle over %u pairs (%zu mismatches)",
                   numPairs, bad);
     PXG_CHECK_MSG(pathsHit == numPairs, "every pair compared (%zu/%u)", pathsHit, numPairs);

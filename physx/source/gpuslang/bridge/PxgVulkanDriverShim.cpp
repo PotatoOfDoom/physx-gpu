@@ -64,6 +64,18 @@ extern "C" CUresult cuCtxGetStreamPriorityRange(int* leastPriority, int* greates
     return CUDA_SUCCESS;
 }
 
+// cuOccupancyMaxActiveBlocksPerMultiprocessor: PxgCudaBroadPhaseSap::
+// computeIncrementalSapGridDim (5.13) asks how many blocks fit on an SM.  Vulkan exposes
+// neither the register count of a pipeline nor the per-core residency, so the query fails
+// and the engine keeps its default grid; the kernel's grid-stride loop is correct for any.
+extern "C" CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, CUfunction /*func*/,
+                                                                int /*blockSize*/, size_t /*dynamicSMemSize*/)
+{
+    if (numBlocks)
+        *numBlocks = 0;
+    return CUresult(CUDA_ERROR_NOT_SUPPORTED);
+}
+
 // cuStreamQuery: report the stream's work complete.  The Vulkan submission model
 // drains a stream's work synchronously at the bridge's flush/synchronize points, so
 // by the time the engine polls, the work is done -> "ready".

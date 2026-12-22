@@ -53,9 +53,13 @@
 //   * mJointOffset windows in REVERSED link order (disjoint, off the
 //     forward cursor), and the record's jointForce slice is indexed by
 //     exactly that offset -- a cursor mutant reads the wrong forces;
-//   * the record pool is real: 544-byte PxgArticulation images with only
-//     the zAForces (@88) and jointForce (@136) pointers live, everything
+//   * the record pool is real: 496-byte PxgArticulation images with only
+//     the zAForces (@88) and jointForce (@128) pointers live, everything
 //     else 0xAB;
+//   * 5.13: the record is the one the block's mArticulationIndex names, not
+//     the thread index: the seeded permutation has NO fixed point and every
+//     record carries its own forces, so indexing by thread goes wrong on every
+//     articulation that has any (up to 5.12 the kernel did that);
 //   * one THREAD per articulation, block (64,1,1): 40 live threads over
 //     two warp slices, threads 40..63 dead (their block lanes stay poison).
 
@@ -111,6 +115,9 @@ const uint32_t ATS_DESC_SIZE = 344;
 const uint32_t ATS_R_ZA_FORCES = 88;
 const uint32_t ATS_R_JOINT_FORCE = 128;
 
+// block lane -> record, without a fixed point (6k + 3 is odd, 40 is even)
+static uint32_t atsRecord(uint32_t k) { return (k * 7u + 3u) % ATS_NB_ARTI; }
+
 static uint32_t atsNumLinks(uint32_t k) { return 1u + (k % 7u); }
 static bool atsFixBase(uint32_t k) { return (k % 3u) == 1u; }
 // seeded mStateDirty: NEVER 1, so the kernel's unconditional assign of 1 is
@@ -162,6 +169,7 @@ static void atsFill(physx::PxgArticulationBlockData* ab,
     const uint32_t numLinks = atsNumLinks(k);
 
     ab->mNumLinks[lane] = numLinks;
+    ab->mArticulationIndex[lane] = atsRecord(k);
     ab->mFlags[lane] = atsFlags(k);
     ab->mStateDirty[lane] = uint8_t(atsDirtySeed(k));
 
@@ -270,6 +278,7 @@ PXG_TEST(artiApplyTgsSubstepForces)
             if (atsFixBase(k)) { ++nFixed; if (nl > 1) ++nFixedMulti; }
             else ++nFree;
             dirtySeen[atsDirtySeed(k)] += 1u;
+            PXG_CHECK_MSG(atsRecord(k) != k, "arti %u sits in the record of its thread index", k);
             uint32_t cursor = 0;
             for (uint32_t i = 1; i < nl; ++i)
             {
@@ -328,8 +337,8 @@ PXG_TEST(artiApplyTgsSubstepForces)
         const uint32_t w = k / 32u, lane = k % 32u;
         atsMirror(&wantAb[w], &wantLk[size_t(w) * ATS_MAX_LINKS],
                   &wantDf[size_t(w) * ATS_MAX_DOFS],
-                  zImg.data() + size_t(k) * ATS_MAX_LINKS * 6u,
-                  jfImg.data() + size_t(k) * ATS_MAX_DOFS, lane, ATS_STEP_DT);
+                  zImg.data() + size_t(atsRecord(k)) * ATS_MAX_LINKS * 6u,
+                  jfImg.data() + size_t(atsRecord(k)) * ATS_MAX_DOFS, lane, ATS_STEP_DT);
     }
 
     PxgDevicePtr dAb = 0, dLk = 0, dDf = 0, dZ = 0, dJf = 0, dRec = 0, dDesc = 0;
